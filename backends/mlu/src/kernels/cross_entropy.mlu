@@ -1,4 +1,18 @@
-// BANG C device kernels; host/framework integration is in the matching .cc file.
+// 纯 BANG C kernel + 启动器（cncc 编译，只允许 C++11 级别语法，不含框架头）。
+// 框架集成见同目录 cross_entropy.cc。
+// 语义对应上游 src/kernels/cuda/cross_entropy.cu：max/Σexp 归约全程 FP32，batch 均值由 host 侧完成。
+//
+// 并行与向量化：按 sample = taskId、步长 taskDim 把行分给全部 MLU core，一行内的 max / Σexp /
+// 梯度仍由同一个 task 顺序完成（归约边界不变，无需跨 task 同步）；行内按 kChunkElems 分块 DMA 进
+// NRAM 后用向量指令处理。
+//
+// 本工具链（cncc 5.7.2，mtp_592）实测到的约束，改动前请先确认：
+//  - __bang_exp(float) 的相对误差约 2e-6（30 ulp），标量 expf 是 1 ulp。fp32 对 CUDA 的 1e-5 阈值
+//    余量本来只有 6e-6~9e-6，所以这里用 CeExp 自己拼 ≤1 ulp 的向量 exp。
+//  - __bang_max 会生成 cnas 无法汇编的指令（max.nram.f32）；__bang_argmax 把最大值放在 dst[0]。
+//  - __bang_sum 的 count 不是 64 的倍数时结果不可靠；__bang_reduce_sum 的 dst[0] 不是全量。
+//  - __bang_active_exp / __bang_active_exphp 对 float 结果不对，不能用。
+//  - 每条向量指令有 ~2.7 us 的固定开销（与元素数基本无关），块取大一些把它摊薄。
 
 #include <stdint.h>
 #include <type_traits>
@@ -10,27 +24,121 @@
 namespace {
 using infini_train::kernels::mlu::MluScalarType;
 
-constexpr uint32_t kDefaultTaskCount = 4;
+// 每块元素数：float 下 4 个缓冲共 256 KiB（NRAM 为 512 KiB）。整行不需要放进 NRAM，词表多大都适用
+constexpr int64_t kChunkElems = 16384;
+constexpr int kVecAlign = 64;
+constexpr int kChunkPadded = kChunkElems + kVecAlign;
+// 尾块 [len, lenp) 的 pad 值：CeExp 会把输入夹到 ≥ -110，pad 经 exp 后对 FP32 求和没有贡献，
+// 且不会成为 max。half 的有限范围是 ±65504，所以不能取 -1e30。
+constexpr float kPadLogit = -60000.0f;
 
-// The float NRAM tile is 32 KiB and aligned to the 128-byte NFU unit.
-constexpr int64_t kNramChunkElems = 8192;
+// dst[i] = exp(src[i])，n 为 64 的倍数；dst 可以与 src 同址，t / p 为 n 个元素的暂存区。
+__mlu_device__ void CeExp(float *dst, float *t, float *p, float *src, int n) {
+    // softmax 的输入恒 ≤ 0；夹到 [-110, 88] 让 -inf 变成有限值，并保证下面 2^(nf+64) 不上溢
+    __bang_maximum_scalar(dst, src, -110.0f, n);
+    __bang_minimum_scalar(dst, dst, 88.0f, n);
+    // nf = round(x·log2e)，余项 r = x − nf·ln2 落在 ±ln2/2 内
+    __bang_mul_scalar(t, dst, 1.4426950408889634f, n);
+    __bang_add_scalar(t, t, 0.5f, n);
+    __bang_floor(t, t, n);
+    // Cody-Waite：ln2_hi 低 12 位为 0，|nf| < 4096 时 nf·ln2_hi 在 FP32 里精确
+    __bang_mul_scalar(p, t, 0.693145751953125f, n);
+    __bang_sub(p, dst, p, n);
+    __bang_mul_scalar(dst, t, 1.428606765330187e-06f, n);
+    __bang_sub(p, p, dst, n);
+    // exp(r) ≈ Σ_{k≤7} r^k/k!（|r| ≤ 0.35 时截断误差 5e-9），Horner 求值
+    __bang_mul_scalar(dst, p, 1.9841269841269841e-04f, n);
+    __bang_add_scalar(dst, dst, 1.3888888888888889e-03f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 8.3333333333333333e-03f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 4.1666666666666664e-02f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 1.6666666666666667e-01f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 0.5f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 1.0f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 1.0f, n);
+    // 2^nf：整数点的 __bang_pow2 精确。nf ≥ -159 时 2^(nf+64) 恒为规格化数，再乘 2^-64 平滑下溢
+    __bang_add_scalar(t, t, 64.0f, n);
+    __bang_pow2(t, t, n);
+    __bang_mul(dst, dst, t, n);
+    __bang_mul_scalar(dst, dst, 5.421010862427522e-20f, n);
+}
 
-// Partition independent elements or rows using taskId and taskDim.
-// Each output has one writer; reductions stay within a task in their original order.
+// 取 [len, lenp) 的 pad 长度：lenp 是不小于 len 的最小的 64 的倍数
+__mlu_device__ int CePadded(int64_t num_classes, int64_t off, int *len) {
+    const int64_t remaining = num_classes - off;
+    *len = remaining < kChunkElems ? static_cast<int>(remaining) : static_cast<int>(kChunkElems);
+    return (*len + kVecAlign - 1) / kVecAlign * kVecAlign;
+}
+
+// 把行的 [off, off+len) 搬进 NRAM：raw 是原 dtype，xf 是 FP32；[len, lenp) 置 kPadLogit。
+// float 时 raw 与 xf 是同一块缓冲。
+__mlu_device__ void CeLoadChunk(float *xf, float *raw, const float *src, int len, int lenp) {
+    __memcpy(raw, src, len * sizeof(float), GDRAM2NRAM);
+    for (int i = len; i < lenp; ++i) { raw[i] = kPadLogit; }
+}
+__mlu_device__ void CeLoadChunk(float *xf, half *raw, const half *src, int len, int lenp) {
+    __memcpy(raw, src, len * sizeof(half), GDRAM2NRAM);
+    __bang_half2float(xf, raw, lenp);
+    for (int i = len; i < lenp; ++i) { xf[i] = kPadLogit; }
+}
+__mlu_device__ void CeLoadChunk(float *xf, bfloat16_t *raw, const bfloat16_t *src, int len, int lenp) {
+    __memcpy(raw, src, len * sizeof(bfloat16_t), GDRAM2NRAM);
+    __bang_bfloat162float(xf, raw, lenp);
+    for (int i = len; i < lenp; ++i) { xf[i] = kPadLogit; }
+}
+
+__mlu_device__ void CeStoreChunk(float *dst, float *raw, const float *xf, int len, int lenp) {
+    __memcpy(dst, xf, len * sizeof(float), NRAM2GDRAM);
+}
+__mlu_device__ void CeStoreChunk(half *dst, half *raw, const float *xf, int len, int lenp) {
+    __bang_float2half(raw, xf, lenp);
+    __memcpy(dst, raw, len * sizeof(half), NRAM2GDRAM);
+}
+__mlu_device__ void CeStoreChunk(bfloat16_t *dst, bfloat16_t *raw, const float *xf, int len, int lenp) {
+    __bang_float2bfloat16(raw, xf, lenp);
+    __memcpy(dst, raw, len * sizeof(bfloat16_t), NRAM2GDRAM);
+}
+
+// float 输入时原 dtype 缓冲就是 xf 本身
+template <typename T> __mlu_device__ T *CeRaw(T *raw, float *xf) { return raw; }
+__mlu_device__ float *CeRaw(float *raw, float *xf) { return xf; }
 
 template <typename Ttarget, typename Tinput>
 __mlu_global__ void CrossEntropyForwardKernel(const Tinput *input, const Ttarget *target, Tinput *loss, int64_t bs,
                                               int64_t num_classes) {
+    __nram__ Tinput raw[kChunkPadded];
+    __nram__ float xf[kChunkPadded];
+    __nram__ float t[kChunkPadded];
+    __nram__ float p[kChunkPadded];
+    __nram__ float red[kVecAlign];
+    Tinput *raw_ptr = CeRaw(raw, xf);
+
     for (int64_t sample = taskId; sample < bs; sample += taskDim) {
         const Tinput *row = input + sample * num_classes;
 
         float max_logit = -__builtin_inff();
-        for (int64_t i = 0; i < num_classes; ++i) {
-            const float v = static_cast<float>(row[i]);
-            max_logit = v > max_logit ? v : max_logit;
+        for (int64_t off = 0; off < num_classes; off += kChunkElems) {
+            int len = 0;
+            const int lenp = CePadded(num_classes, off, &len);
+            CeLoadChunk(xf, raw_ptr, row + off, len, lenp);
+            __bang_argmax(red, xf, lenp);
+            max_logit = red[0] > max_logit ? red[0] : max_logit;
         }
+
         float sum_exp = 0.0f;
-        for (int64_t i = 0; i < num_classes; ++i) { sum_exp += expf(static_cast<float>(row[i]) - max_logit); }
+        for (int64_t off = 0; off < num_classes; off += kChunkElems) {
+            int len = 0;
+            const int lenp = CePadded(num_classes, off, &len);
+            CeLoadChunk(xf, raw_ptr, row + off, len, lenp);
+            __bang_sub_scalar(xf, xf, max_logit, lenp);
+            CeExp(xf, t, p, xf, lenp);
+            sum_exp += __bang_sum(xf, lenp);
+        }
 
         const int64_t target_class = static_cast<int64_t>(target[sample]);
         const float target_val = static_cast<float>(row[target_class]) - max_logit;
@@ -38,12 +146,16 @@ __mlu_global__ void CrossEntropyForwardKernel(const Tinput *input, const Ttarget
     }
 }
 
-// Move whole tiles between GDRAM and NRAM. Preserve scalar arithmetic and
-// class traversal order; vector math could change rounding.
 template <typename Ttarget, typename Tinput>
 __mlu_global__ void CrossEntropyBackwardKernel(const Tinput *input, Tinput *grad_input, const Ttarget *target,
                                                const Tinput *grad_output, int64_t bs, int64_t num_classes) {
-    __nram__ Tinput staging[kNramChunkElems];
+    __nram__ Tinput raw[kChunkPadded];
+    __nram__ float xf[kChunkPadded];
+    __nram__ float t[kChunkPadded];
+    __nram__ float p[kChunkPadded];
+    __nram__ float red[kVecAlign];
+    Tinput *raw_ptr = CeRaw(raw, xf);
+
     const float inv_bs = 1.0f / bs;
     const float grad_scale = static_cast<float>(grad_output[0]);
     for (int64_t sample = taskId; sample < bs; sample += taskDim) {
@@ -51,51 +163,62 @@ __mlu_global__ void CrossEntropyBackwardKernel(const Tinput *input, Tinput *grad
         Tinput *grad_row = grad_input + sample * num_classes;
 
         float max_logit = -__builtin_inff();
-        for (int64_t off = 0; off < num_classes; off += kNramChunkElems) {
-            const int64_t remaining = num_classes - off;
-            const int64_t len = remaining < kNramChunkElems ? remaining : kNramChunkElems;
-            __memcpy(staging, row + off, static_cast<uint32_t>(len * sizeof(Tinput)), GDRAM2NRAM);
-            for (int64_t i = 0; i < len; ++i) {
-                const float v = static_cast<float>(staging[i]);
-                max_logit = v > max_logit ? v : max_logit;
-            }
+        for (int64_t off = 0; off < num_classes; off += kChunkElems) {
+            int len = 0;
+            const int lenp = CePadded(num_classes, off, &len);
+            CeLoadChunk(xf, raw_ptr, row + off, len, lenp);
+            __bang_argmax(red, xf, lenp);
+            max_logit = red[0] > max_logit ? red[0] : max_logit;
         }
 
         float sum_exp = 0.0f;
-        for (int64_t off = 0; off < num_classes; off += kNramChunkElems) {
-            const int64_t remaining = num_classes - off;
-            const int64_t len = remaining < kNramChunkElems ? remaining : kNramChunkElems;
-            __memcpy(staging, row + off, static_cast<uint32_t>(len * sizeof(Tinput)), GDRAM2NRAM);
-            for (int64_t i = 0; i < len; ++i) { sum_exp += expf(static_cast<float>(staging[i]) - max_logit); }
+        for (int64_t off = 0; off < num_classes; off += kChunkElems) {
+            int len = 0;
+            const int lenp = CePadded(num_classes, off, &len);
+            CeLoadChunk(xf, raw_ptr, row + off, len, lenp);
+            __bang_sub_scalar(xf, xf, max_logit, lenp);
+            CeExp(xf, t, p, xf, lenp);
+            sum_exp += __bang_sum(xf, lenp);
         }
 
         const int64_t target_class = static_cast<int64_t>(target[sample]);
         const float scale = 1.0f / sum_exp;
-        for (int64_t off = 0; off < num_classes; off += kNramChunkElems) {
-            const int64_t remaining = num_classes - off;
-            const int64_t len = remaining < kNramChunkElems ? remaining : kNramChunkElems;
-            __memcpy(staging, row + off, static_cast<uint32_t>(len * sizeof(Tinput)), GDRAM2NRAM);
-            for (int64_t i = 0; i < len; ++i) {
-                const float exp_val = expf(static_cast<float>(staging[i]) - max_logit);
-                const float target_term = off + i == target_class ? 1.0f : 0.0f;
-                staging[i] = static_cast<Tinput>((exp_val * scale - target_term) * inv_bs * grad_scale);
+        for (int64_t off = 0; off < num_classes; off += kChunkElems) {
+            int len = 0;
+            const int lenp = CePadded(num_classes, off, &len);
+            CeLoadChunk(xf, raw_ptr, row + off, len, lenp);
+            __bang_sub_scalar(xf, xf, max_logit, lenp);
+            CeExp(xf, t, p, xf, lenp);
+            __bang_mul_scalar(xf, xf, scale, lenp);
+            if (target_class >= off && target_class < off + len) {
+                xf[target_class - off] -= 1.0f;
             }
-            __memcpy(grad_row + off, staging, static_cast<uint32_t>(len * sizeof(Tinput)), NRAM2GDRAM);
+            __bang_mul_scalar(xf, xf, inv_bs, lenp);
+            __bang_mul_scalar(xf, xf, grad_scale, lenp);
+            CeStoreChunk(grad_row + off, raw_ptr, xf, len, lenp);
         }
     }
 }
 
-// Block launch; taskId/taskDim partition the independent work.
-const cnrtDim3_t kDim = {4, 4, 1};
+// Block 任务 + dim = {4, cluster 数, 1}：taskDim 等于设备的 MLU core 总数（MLU590 为 32）。
+// 查不到时退回 16（与旧实现一致）；行数少于 taskDim 时多出的 task 直接退出。
+cnrtDim3_t CeGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
 
 template <typename Ttarget, typename Tinput>
 void CrossEntropyForwardTyped(const void *input, const void *target, void *loss, int64_t bs, int64_t num_classes,
                               cnrtQueue_t queue) {
-    // Assign independent token rows to more tasks; preserve each row's reduction order.
-    const bool wide = std::is_same<Tinput, float>::value && std::is_same<Ttarget, int64_t>::value && bs >= 48
-                   && num_classes >= 8192;
-    const cnrtDim3_t forward_dim = wide ? cnrtDim3_t{4, 12, 1} : kDim;
-    CrossEntropyForwardKernel<Ttarget, Tinput><<<forward_dim, cnrtFuncTypeBlock, queue>>>(
+    CrossEntropyForwardKernel<Ttarget, Tinput><<<CeGrid(), cnrtFuncTypeBlock, queue>>>(
         static_cast<const Tinput *>(input), static_cast<const Ttarget *>(target), static_cast<Tinput *>(loss), bs,
         num_classes);
 }
@@ -103,8 +226,7 @@ void CrossEntropyForwardTyped(const void *input, const void *target, void *loss,
 template <typename Ttarget, typename Tinput>
 void CrossEntropyBackwardTyped(const void *input, void *grad_input, const void *target, const void *grad_output,
                                int64_t bs, int64_t num_classes, cnrtQueue_t queue) {
-    const cnrtDim3_t backward_dim = bs >= 48 ? cnrtDim3_t{4, 12, 1} : kDim;
-    CrossEntropyBackwardKernel<Ttarget, Tinput><<<backward_dim, cnrtFuncTypeBlock, queue>>>(
+    CrossEntropyBackwardKernel<Ttarget, Tinput><<<CeGrid(), cnrtFuncTypeBlock, queue>>>(
         static_cast<const Tinput *>(input), static_cast<Tinput *>(grad_input), static_cast<const Ttarget *>(target),
         static_cast<const Tinput *>(grad_output), bs, num_classes);
 }

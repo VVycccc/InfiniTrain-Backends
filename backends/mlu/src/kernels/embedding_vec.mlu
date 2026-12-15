@@ -1,0 +1,183 @@
+// Embedding 前向与反向的向量化 / 多核 DMA 路径。纯 BANG C kernel + 启动器，不含框架头。
+// 分发在 embedding.mlu 的 EmbeddingForwardLaunch / EmbeddingBackwardLaunch；开关见 mlu_fast_path.h。
+//
+// 前向：按 token 段分给全部 MLU core，每个 token 只读一次 input[t]，整行按块 DMA（GDRAM2NRAM -> NRAM2GDRAM），
+// 越界下标跳过，与标量 EmbeddingForwardKernel 逐位一致。
+// 反向：按词表行号 ix % taskDim == taskId 归属到唯一 task，各 task 顺序流式扫描 input（NRAM 分块），
+// 命中自己负责的词表行时对 embed_dim 走向量加法。同一词表行按 token 升序累加、无跨核竞争、无需原子，
+// 对 FP32 / BF16 / FP16 均与 EmbeddingBackwardKernelV2 逐位一致，复杂度从 O(V*T) 降为 O(T)。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_fast_path.h"
+
+namespace {
+using infini_train::kernels::mlu::MluScalarType;
+
+constexpr int64_t EmbFwdBufBytes = 65536;
+constexpr int EmbIdBatch = 512;
+
+constexpr int64_t EmbBwdChunkElems = 16384;
+constexpr int EmbBwdVecAlign = 128;
+constexpr int EmbBwdChunkPadded = EmbBwdChunkElems + EmbBwdVecAlign;
+constexpr int EmbBwdIdBatch = 2048;
+
+cnrtDim3_t EmbGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+inline __mlu_device__ void EmbToF32(float *dst, const bfloat16_t *src, int n) { __bang_bfloat162float(dst, src, n); }
+inline __mlu_device__ void EmbToF32(float *dst, const half *src, int n) { __bang_half2float(dst, src, n); }
+inline __mlu_device__ void EmbFromF32(bfloat16_t *dst, const float *src, int n) { __bang_float2bfloat16(dst, src, n); }
+inline __mlu_device__ void EmbFromF32(half *dst, const float *src, int n) { __bang_float2half(dst, src, n); }
+
+__mlu_global__ void EmbForwardKernel(const int64_t *input, char *output, const char *weight, int64_t num_tokens,
+                                     int64_t row_bytes, int64_t vocab_size) {
+    __nram__ char buf[EmbFwdBufBytes];
+    __nram__ int64_t ids[EmbIdBatch];
+
+    const int64_t t_start = (num_tokens * static_cast<int64_t>(taskId)) / static_cast<int64_t>(taskDim);
+    const int64_t t_end = (num_tokens * static_cast<int64_t>(taskId + 1)) / static_cast<int64_t>(taskDim);
+    for (int64_t t0 = t_start; t0 < t_end; t0 += EmbIdBatch) {
+        const int64_t rem = t_end - t0;
+        const int cnt = rem < EmbIdBatch ? static_cast<int>(rem) : EmbIdBatch;
+        __memcpy(ids, input + t0, cnt * sizeof(int64_t), GDRAM2NRAM);
+        for (int k = 0; k < cnt; ++k) {
+            const int64_t ix = ids[k];
+            if (ix < 0 || ix >= vocab_size) {
+                continue;
+            }
+            const char *src_row = weight + ix * row_bytes;
+            char *dst_row = output + (t0 + k) * row_bytes;
+            for (int64_t off = 0; off < row_bytes; off += EmbFwdBufBytes) {
+                const int64_t r = row_bytes - off;
+                const int len = r < EmbFwdBufBytes ? static_cast<int>(r) : static_cast<int>(EmbFwdBufBytes);
+                __memcpy(buf, src_row + off, len, GDRAM2NRAM);
+                __memcpy(dst_row + off, buf, len, NRAM2GDRAM);
+            }
+        }
+    }
+}
+
+__mlu_global__ void EmbBackwardF32Kernel(const int64_t *input, const float *grad_output, float *grad_weight,
+                                         int64_t num_tokens, int64_t embed_dim, int64_t vocab_size) {
+    __nram__ int64_t ids[EmbBwdIdBatch];
+    __nram__ float gw[EmbBwdChunkPadded];
+    __nram__ float go[EmbBwdChunkPadded];
+
+    const int64_t tid = static_cast<int64_t>(taskId);
+    const int64_t tdim = static_cast<int64_t>(taskDim);
+    for (int64_t t0 = 0; t0 < num_tokens; t0 += EmbBwdIdBatch) {
+        const int64_t rem = num_tokens - t0;
+        const int cnt = rem < EmbBwdIdBatch ? static_cast<int>(rem) : EmbBwdIdBatch;
+        __memcpy(ids, input + t0, cnt * sizeof(int64_t), GDRAM2NRAM);
+        for (int k = 0; k < cnt; ++k) {
+            const int64_t ix = ids[k];
+            if (ix < 0 || ix >= vocab_size || (ix % tdim) != tid) {
+                continue;
+            }
+            const float *src_row = grad_output + (t0 + k) * embed_dim;
+            float *dst_row = grad_weight + ix * embed_dim;
+            for (int64_t off = 0; off < embed_dim; off += EmbBwdChunkElems) {
+                const int64_t r = embed_dim - off;
+                const int len = r < EmbBwdChunkElems ? static_cast<int>(r) : static_cast<int>(EmbBwdChunkElems);
+                const int lenp = (len + EmbBwdVecAlign - 1) / EmbBwdVecAlign * EmbBwdVecAlign;
+                __memcpy(gw, dst_row + off, len * sizeof(float), GDRAM2NRAM);
+                __memcpy(go, src_row + off, len * sizeof(float), GDRAM2NRAM);
+                __bang_add(gw, gw, go, lenp);
+                __memcpy(dst_row + off, gw, len * sizeof(float), NRAM2GDRAM);
+            }
+        }
+    }
+}
+
+template <typename T>
+__mlu_global__ void EmbBackward16Kernel(const int64_t *input, const T *grad_output, T *grad_weight, int64_t num_tokens,
+                                        int64_t embed_dim, int64_t vocab_size) {
+    __nram__ int64_t ids[EmbBwdIdBatch];
+    __nram__ T raw_gw[EmbBwdChunkPadded];
+    __nram__ T raw_go[EmbBwdChunkPadded];
+    __nram__ float gw[EmbBwdChunkPadded];
+    __nram__ float go[EmbBwdChunkPadded];
+
+    const int64_t tid = static_cast<int64_t>(taskId);
+    const int64_t tdim = static_cast<int64_t>(taskDim);
+    for (int64_t t0 = 0; t0 < num_tokens; t0 += EmbBwdIdBatch) {
+        const int64_t rem = num_tokens - t0;
+        const int cnt = rem < EmbBwdIdBatch ? static_cast<int>(rem) : EmbBwdIdBatch;
+        __memcpy(ids, input + t0, cnt * sizeof(int64_t), GDRAM2NRAM);
+        for (int k = 0; k < cnt; ++k) {
+            const int64_t ix = ids[k];
+            if (ix < 0 || ix >= vocab_size || (ix % tdim) != tid) {
+                continue;
+            }
+            const T *src_row = grad_output + (t0 + k) * embed_dim;
+            T *dst_row = grad_weight + ix * embed_dim;
+            for (int64_t off = 0; off < embed_dim; off += EmbBwdChunkElems) {
+                const int64_t r = embed_dim - off;
+                const int len = r < EmbBwdChunkElems ? static_cast<int>(r) : static_cast<int>(EmbBwdChunkElems);
+                const int lenp = (len + EmbBwdVecAlign - 1) / EmbBwdVecAlign * EmbBwdVecAlign;
+                __memcpy(raw_gw, dst_row + off, len * sizeof(T), GDRAM2NRAM);
+                __memcpy(raw_go, src_row + off, len * sizeof(T), GDRAM2NRAM);
+                EmbToF32(gw, raw_gw, lenp);
+                EmbToF32(go, raw_go, lenp);
+                __bang_add(gw, gw, go, lenp);
+                EmbFromF32(raw_gw, gw, lenp);
+                __memcpy(dst_row + off, raw_gw, len * sizeof(T), NRAM2GDRAM);
+            }
+        }
+    }
+}
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+bool EmbeddingForwardVecLaunch(const void *input, void *output, const void *weight, int64_t num_tokens,
+                               int64_t embed_dim, int64_t vocab_size, int elem_size, cnrtQueue_t queue) {
+    if (elem_size <= 0 || num_tokens <= 0 || embed_dim <= 0 || vocab_size <= 0) {
+        return num_tokens == 0 || embed_dim == 0;
+    }
+    EmbForwardKernel<<<EmbGrid(), cnrtFuncTypeBlock, queue>>>(
+        static_cast<const int64_t *>(input), static_cast<char *>(output), static_cast<const char *>(weight), num_tokens,
+        embed_dim * elem_size, vocab_size);
+    return true;
+}
+
+bool EmbeddingBackwardVecLaunch(const void *input, const void *grad_output, void *grad_weight, int64_t num_tokens,
+                                int64_t embed_dim, int64_t vocab_size, MluScalarType type, cnrtQueue_t queue) {
+    if (num_tokens <= 0 || embed_dim <= 0 || vocab_size <= 0) {
+        return num_tokens == 0 || embed_dim == 0;
+    }
+    switch (type) {
+    case MluScalarType::kF32:
+        EmbBackwardF32Kernel<<<EmbGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const int64_t *>(input), static_cast<const float *>(grad_output),
+            static_cast<float *>(grad_weight), num_tokens, embed_dim, vocab_size);
+        return true;
+    case MluScalarType::kBF16:
+        EmbBackward16Kernel<bfloat16_t><<<EmbGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const int64_t *>(input), static_cast<const bfloat16_t *>(grad_output),
+            static_cast<bfloat16_t *>(grad_weight), num_tokens, embed_dim, vocab_size);
+        return true;
+    case MluScalarType::kF16:
+        EmbBackward16Kernel<half><<<EmbGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const int64_t *>(input), static_cast<const half *>(grad_output),
+            static_cast<half *>(grad_weight), num_tokens, embed_dim, vocab_size);
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace infini_train::kernels::mlu

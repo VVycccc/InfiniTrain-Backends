@@ -1,0 +1,107 @@
+// Gather 前向反向：沿 dim 聚合（非 dim 维要求 index 与 input 同形，折叠成 N/W + 该维 H）。
+// 纯 BANG C kernel + 启动器（cncc 编译，只允许 C++11 级别语法，不含框架头）。
+// 框架集成见同目录 gather.cc；index 为 int64、与 output 同布局；负下标归一并 clamp
+// （同 CPU/CUDA 的 norm_index 预处理）。backward 用确定性重放累加（tie 相加），无原子。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_kernel_api.h"
+
+namespace infini_train::kernels::mlu {
+namespace {
+
+// 启动配置与 transform.mlu 同一机制：cnrtFuncTypeBlock + {4,4,1} 共 16 task
+const cnrtDim3_t kGatherDim = {4, 4, 1};
+
+__mlu_func__ int64_t GatherNormIdx(int64_t v, int64_t H_in) {
+    if (v < 0) {
+        v += H_in;
+    }
+    if (v < 0) {
+        v = 0;
+    }
+    if (v >= H_in) {
+        v = H_in - 1;
+    }
+    return v;
+}
+
+// 前向：out[i] = in[t*H_in*W + j*W + w]，j = norm(idx[i])
+template <typename T>
+__mlu_global__ void GatherForwardKernel(const T *input, const int64_t *index, T *output, int64_t H_in, int64_t H_out,
+                                        int64_t W, int64_t n) {
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        const int64_t w = i % W;
+        const int64_t h = (i / W) % H_out;
+        const int64_t t = i / (H_out * W);
+        const int64_t j = GatherNormIdx(index[i], H_in);
+        output[i] = input[t * H_in * W + j * W + w];
+    }
+}
+
+// 反向：grad_in[t, j, w] = sum_{h: norm(idx[t,h,w])==j} grad_out[t, h, w]（逐线重放）
+template <typename T>
+__mlu_global__ void GatherBackwardKernel(const int64_t *index, const T *grad_output, T *grad_input, int64_t H_in,
+                                         int64_t H_out, int64_t W, int64_t n_lines) {
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const int64_t w = i % W;
+        const int64_t t = i / W;
+        const int64_t *idx_line = index + t * H_out * W + w;
+        const T *go_line = grad_output + t * H_out * W + w;
+        T *gi_line = grad_input + t * H_in * W + w;
+        for (int64_t j = 0; j < H_in; ++j) {
+            float acc = 0.0f;
+            for (int64_t h = 0; h < H_out; ++h) {
+                const int64_t jj = GatherNormIdx(idx_line[h * W], H_in);
+                if (jj == j) {
+                    acc += static_cast<float>(go_line[h * W]);
+                }
+            }
+            gi_line[j * W] = static_cast<T>(acc);
+        }
+    }
+}
+
+template <typename T>
+void GatherForwardTyped(const void *input, const void *index, void *output, int64_t H_in, int64_t H_out, int64_t W,
+                        int64_t n, cnrtQueue_t queue) {
+    GatherForwardKernel<T><<<kGatherDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input),
+                                                                     static_cast<const int64_t *>(index),
+                                                                     static_cast<T *>(output), H_in, H_out, W, n);
+}
+
+template <typename T>
+void GatherBackwardTyped(const void *index, const void *grad_output, void *grad_input, int64_t H_in, int64_t H_out,
+                         int64_t W, int64_t n_lines, cnrtQueue_t queue) {
+    GatherBackwardKernel<T><<<kGatherDim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<const int64_t *>(index), static_cast<const T *>(grad_output), static_cast<T *>(grad_input), H_in,
+        H_out, W, n_lines);
+}
+
+// 浮点三型分发（同 elementwise.mlu 惯例）
+#define MLU_GATHER_FLOAT_SWITCH(fn, ...)                                                                               \
+    switch (type) {                                                                                                    \
+    case MluScalarType::kF16:                                                                                          \
+        fn<half>(__VA_ARGS__);                                                                                         \
+        return;                                                                                                        \
+    case MluScalarType::kBF16:                                                                                         \
+        fn<bfloat16_t>(__VA_ARGS__);                                                                                   \
+        return;                                                                                                        \
+    case MluScalarType::kF32:                                                                                          \
+        fn<float>(__VA_ARGS__);                                                                                        \
+        return;                                                                                                        \
+    }
+} // namespace
+
+void GatherForwardLaunch(const void *input, const void *index, void *output, int64_t H_in, int64_t H_out, int64_t W,
+                         int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
+    MLU_GATHER_FLOAT_SWITCH(GatherForwardTyped, input, index, output, H_in, H_out, W, num_elements, queue)
+}
+
+void GatherBackwardLaunch(const void *index, const void *grad_output, void *grad_input, int64_t H_in, int64_t H_out,
+                          int64_t W, int64_t n_lines, MluScalarType type, cnrtQueue_t queue) {
+    MLU_GATHER_FLOAT_SWITCH(GatherBackwardTyped, index, grad_output, grad_input, H_in, H_out, W, n_lines, queue)
+}
+} // namespace infini_train::kernels::mlu

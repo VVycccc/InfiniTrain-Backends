@@ -1,0 +1,320 @@
+// elementwise_vec.mlu 里 bf16 / fp16 二元前向（EvBinary16Kernel）的独立回归：直接包含两个生产文件，在同一份设备数据上
+// 与 elementwise.mlu 的标量 kernel 逐位对比，并确认生产入口 BinaryForwardLaunch 走的是向量路径、结果相同。
+//
+// 编译并运行（容器内；选一张空闲卡）：
+//   cncc -std=c++17 -o /tmp/elementwise16_vec_test backends/mlu/tests/elementwise16_vec_test.mlu \
+//       -Ibackends/mlu/src/kernels -Ibackends/mlu/src -I"$NEUWARE_HOME/include" -L"$NEUWARE_HOME/lib64" \
+//       -lcnrt -lstdc++ -lm -lpthread
+//   MLU_VISIBLE_DEVICES=<card> /tmp/elementwise16_vec_test [check|bench|all]
+//   MLU_EW_FAST=0 MLU_VISIBLE_DEVICES=<card> /tmp/elementwise16_vec_test check   （开关关闭时入口应与标量版相同）
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <chrono>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "elementwise.mlu"
+#include "elementwise_vec.mlu"
+
+using infini_train::kernels::mlu::MluBinaryOp;
+using infini_train::kernels::mlu::MluBroadcastMeta;
+using infini_train::kernels::mlu::MluScalarType;
+
+#define CK(x)                                                                                                          \
+    do {                                                                                                               \
+        cnrtRet_t _r = (x);                                                                                            \
+        if (_r != cnrtSuccess) {                                                                                       \
+            printf("CNRT error %d at %s:%d: %s\n", (int)_r, __FILE__, __LINE__, #x);                                   \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+
+static cnrtQueue_t g_queue;
+static int g_failures = 0;
+
+static uint16_t *DevAlloc(int64_t n) {
+    void *p = nullptr;
+    CK(cnrtMalloc(&p, static_cast<size_t>(n) * 2));
+    return static_cast<uint16_t *>(p);
+}
+
+static std::vector<int64_t> Strides(const std::vector<int64_t> &dims) {
+    std::vector<int64_t> s(dims.size(), 1);
+    for (int d = static_cast<int>(dims.size()) - 2; d >= 0; --d) { s[d] = s[d + 1] * dims[d + 1]; }
+    return s;
+}
+
+// 与 elementwise.cc 的 MakeBroadcastMeta 相同：a/b 的 shape 右对齐到 out 的 ndim，strides 为连续布局
+static MluBroadcastMeta MakeMeta(const std::vector<int64_t> &a, const std::vector<int64_t> &b) {
+    MluBroadcastMeta m{};
+    const int nd = static_cast<int>(a.size());
+    m.ndim = nd;
+    std::vector<int64_t> bs(nd, 1);
+    std::copy_backward(b.begin(), b.end(), bs.end());
+    const auto as = Strides(a), bst = Strides(bs), os = Strides(a);
+    for (int d = 0; d < nd; ++d) {
+        m.a_strides[d] = as[d];
+        m.b_strides[d] = bst[d];
+        m.out_strides[d] = os[d];
+        m.a_shape[d] = a[d];
+        m.b_shape[d] = bs[d];
+    }
+    return m;
+}
+
+// 三种输入：
+//  - random bits：全部位模式都会出现（含 ±0、非规格化数、inf、NaN）
+//  - normal：有限、规格化的随机数，指数在中间范围均匀分布（加减乘的舍入恰好落在正中间的情况自然出现）
+//  - small delta：b 取很小的数，让结果大量落在舍入边界附近
+enum class Data { kRandomBits, kNormal, kSmallDelta };
+
+static uint16_t Random16(std::mt19937 &rng) { return static_cast<uint16_t>(rng() & 0xFFFFu); }
+
+static uint16_t Normal16(std::mt19937 &rng, bool bf16) {
+    const uint32_t exp_bits = bf16 ? 8u : 5u;
+    const uint32_t man_bits = bf16 ? 7u : 10u;
+    const uint32_t exp = (rng() % (exp_bits * 4u)) + (bf16 ? 60u : 5u); // bf16: 2^-67 .. 2^4；fp16: 2^-10 .. 2^9
+    const uint32_t man = rng() & ((1u << man_bits) - 1u);
+    return static_cast<uint16_t>(((rng() & 1u) << 15) | (exp << man_bits) | man);
+}
+
+static std::vector<uint16_t> MakeData(int64_t n, Data kind, bool bf16, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint16_t> v(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        switch (kind) {
+        case Data::kRandomBits:
+            v[i] = Random16(rng);
+            break;
+        case Data::kNormal:
+            v[i] = Normal16(rng, bf16);
+            break;
+        case Data::kSmallDelta: {
+            // 主值 + 相对误差约 2^-9 的小量：a + b 的结果离 bf16 / fp16 舍入边界很近
+            const uint16_t big = Normal16(rng, bf16);
+            const uint32_t man_bits = bf16 ? 7u : 10u;
+            const uint32_t exp_small = bf16 ? (127u - 9u) : (15u - 11u);
+            const uint32_t man = rng() & ((1u << man_bits) - 1u);
+            v[i] = static_cast<uint16_t>(((rng() & 1u) << 15) | (exp_small << man_bits) | man);
+            if (i % 3 == 0) {
+                v[i] = big;
+            }
+            break;
+        }
+        }
+    }
+    return v;
+}
+
+static const char *OpName(MluBinaryOp op) {
+    switch (op) {
+    case MluBinaryOp::kAdd:
+        return "add";
+    case MluBinaryOp::kSub:
+        return "sub";
+    case MluBinaryOp::kMul:
+        return "mul";
+    default:
+        return "div";
+    }
+}
+
+// 一组数据：标量 kernel、向量 kernel、生产入口 BinaryForwardLaunch 三者的输出必须逐位相同（两边都是 NaN 视为相同）
+template <typename T>
+static void Check(const char *tname, bool bf16, MluBinaryOp op, const std::vector<int64_t> &a_shape,
+                  const std::vector<int64_t> &b_shape, const std::vector<uint16_t> &ha,
+                  const std::vector<uint16_t> &hb) {
+    const int64_t na = static_cast<int64_t>(ha.size()), nb = static_cast<int64_t>(hb.size());
+    const MluBroadcastMeta meta = MakeMeta(a_shape, b_shape);
+    const MluScalarType type = bf16 ? MluScalarType::kBF16 : MluScalarType::kF16;
+    uint16_t *da = DevAlloc(na), *db = DevAlloc(nb), *d_scalar = DevAlloc(na), *d_vec = DevAlloc(na),
+             *d_entry = DevAlloc(na);
+    CK(cnrtMemcpy(da, const_cast<uint16_t *>(ha.data()), na * 2, cnrtMemcpyHostToDev)); // cnrtMemcpy 的 src 不是 const
+    CK(cnrtMemcpy(db, const_cast<uint16_t *>(hb.data()), nb * 2, cnrtMemcpyHostToDev));
+    BinaryForwardKernel<T><<<kDim, cnrtFuncTypeBlock, g_queue>>>(reinterpret_cast<T *>(d_scalar),
+                                                                 reinterpret_cast<const T *>(da),
+                                                                 reinterpret_cast<const T *>(db), op, meta, na);
+    const bool handled
+        = infini_train::kernels::mlu::BinaryForwardVecLaunch16(d_vec, da, db, op, meta, na, type, g_queue);
+    infini_train::kernels::mlu::BinaryForwardLaunch(d_entry, da, db, op, type, meta, na, g_queue);
+    const cnrtRet_t sync = cnrtQueueSync(g_queue);
+    if (sync != cnrtSuccess) {
+        printf("[ FAIL ] %s %s: queue sync %d\n", tname, OpName(op), (int)sync);
+        cnrtGetLastError();
+        ++g_failures;
+    }
+    std::vector<uint16_t> ref(na), vec(na), entry(na);
+    CK(cnrtMemcpy(ref.data(), d_scalar, na * 2, cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(vec.data(), d_vec, na * 2, cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(entry.data(), d_entry, na * 2, cnrtMemcpyDevToHost));
+    int64_t bad_vec = 0, bad_entry = 0, nan_payload = 0, shown = 0;
+    for (int64_t i = 0; i < na; ++i) {
+        const uint16_t lo = bf16 ? 0x7F80u : 0x7C00u;
+        auto both_nan = [&](uint16_t p, uint16_t q) {
+            return ((p & lo) == lo) && (p & (lo - 1u)) && ((q & lo) == lo) && (q & (lo - 1u));
+        };
+        auto same = [&](uint16_t p, uint16_t q) {
+            if (p == q) {
+                return true;
+            }
+            if (both_nan(p, q)) {
+                ++nan_payload;
+                return true;
+            }
+            return false;
+        };
+        const bool sv = same(vec[i], ref[i]), se = same(entry[i], ref[i]);
+        bad_vec += !sv;
+        bad_entry += !se;
+        if ((!sv || !se) && shown++ < 4) {
+            printf("    mismatch at %lld: a=0x%04x b[%lld]=0x%04x  scalar=0x%04x  vec=0x%04x  entry=0x%04x\n",
+                   (long long)i, ha[i], (long long)(i % nb), hb[i % nb], ref[i], vec[i], entry[i]);
+        }
+    }
+    const bool ok = bad_vec == 0 && bad_entry == 0 && handled && sync == cnrtSuccess;
+    g_failures += ok ? 0 : 1;
+    std::string shapes;
+    for (int64_t d : a_shape) { shapes += std::to_string(d) + "x"; }
+    shapes.pop_back();
+    shapes += " vs ";
+    for (int64_t d : b_shape) { shapes += std::to_string(d) + "x"; }
+    shapes.pop_back();
+    printf("[%s] %s %-3s a=%-24s n=%9lld | bit diffs vs scalar: vec=%lld entry=%lld (NaN payload diffs not counted: "
+           "%lld)%s\n",
+           ok ? " PASS " : " FAIL ", tname, OpName(op), shapes.c_str(), (long long)na, (long long)bad_vec,
+           (long long)bad_entry, (long long)nan_payload, handled ? "" : "  [vector path NOT taken]");
+    cnrtFree(da);
+    cnrtFree(db);
+    cnrtFree(d_scalar);
+    cnrtFree(d_vec);
+    cnrtFree(d_entry);
+}
+
+template <typename T> static void RunType(const char *tname, bool bf16) {
+    const MluBinaryOp ops[] = {MluBinaryOp::kAdd, MluBinaryOp::kSub, MluBinaryOp::kMul, MluBinaryOp::kDiv};
+    const struct {
+        const char *name;
+        Data kind;
+    } kinds[] = {{"random bits", Data::kRandomBits}, {"normal", Data::kNormal}, {"small delta", Data::kSmallDelta}};
+    // 同形状；b 为行向量（尾部维与 a 相同）；b 为列向量（最内维为 1，每段一个标量）
+    const std::vector<int64_t> shapes[][2] = {
+        {{1280, 768}, {1280, 768}},
+        {{1280, 768}, {768}},
+        {{1280, 768}, {1280, 1}},
+        {{37, 257}, {37, 257}},
+        {{37, 257}, {257}},
+        {{37, 257}, {37, 1}},
+        {{3, 4, 5}, {3, 4, 5}},
+        {{3, 4, 5}, {5}},
+        {{3, 4, 5}, {4, 1}},
+        {{5}, {1}},
+        {{1}, {1}},
+    };
+    for (const auto &op : ops) {
+        for (const auto &k : kinds) {
+            char nm[96];
+            for (const auto &s : shapes) {
+                const int64_t na = s[0][0] * (s[0].size() > 1 ? s[0][1] : 1) * (s[0].size() > 2 ? s[0][2] : 1);
+                const int64_t nb = s[1][0] * (s[1].size() > 1 ? s[1][1] : 1) * (s[1].size() > 2 ? s[1][2] : 1);
+                snprintf(nm, sizeof(nm), "%s %s", tname, k.name);
+                Check<T>(nm, bf16, op, s[0], s[1], MakeData(na, k.kind, bf16, 101u + (unsigned)na),
+                         MakeData(nb, k.kind, bf16, 103u + (unsigned)nb));
+            }
+        }
+    }
+    // 各种长度（含不能整除块大小、不能整除 128 的尾块）
+    const int64_t sizes[]
+        = {1, 3, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097, 16383, 16384, 16385, 32769, 65539, 1000003};
+    for (int64_t n : sizes) {
+        char nm[96];
+        snprintf(nm, sizeof(nm), "%s random n=%lld", tname, (long long)n);
+        Check<T>(nm, bf16, MluBinaryOp::kAdd, {n}, {n}, MakeData(n, Data::kRandomBits, bf16, 7u + (unsigned)n),
+                 MakeData(n, Data::kRandomBits, bf16, 11u + (unsigned)n));
+        snprintf(nm, sizeof(nm), "%s random n=%lld", tname, (long long)n);
+        Check<T>(nm, bf16, MluBinaryOp::kMul, {n}, {n}, MakeData(n, Data::kNormal, bf16, 13u + (unsigned)n),
+                 MakeData(n, Data::kNormal, bf16, 17u + (unsigned)n));
+    }
+}
+
+static int RunCheck() {
+    RunType<bfloat16_t>("bf16", true);
+    RunType<half>("fp16", false);
+    return g_failures;
+}
+
+template <typename T> static void Bench(const char *tname, bool bf16, MluBinaryOp op, int64_t n, bool with_scalar) {
+    const std::vector<uint16_t> ha = MakeData(n, Data::kNormal, bf16, 23u), hb = MakeData(n, Data::kNormal, bf16, 29u);
+    uint16_t *da = DevAlloc(n), *db = DevAlloc(n), *d_scalar = DevAlloc(n), *d_vec = DevAlloc(n);
+    CK(cnrtMemcpy(da, const_cast<uint16_t *>(ha.data()), n * 2, cnrtMemcpyHostToDev));
+    CK(cnrtMemcpy(db, const_cast<uint16_t *>(hb.data()), n * 2, cnrtMemcpyHostToDev));
+    const MluBroadcastMeta meta = MakeMeta({n}, {n});
+    auto t0 = std::chrono::steady_clock::now();
+    const bool handled = infini_train::kernels::mlu::BinaryForwardVecLaunch16(
+        d_vec, da, db, op, meta, n, bf16 ? MluScalarType::kBF16 : MluScalarType::kF16, g_queue);
+    CK(cnrtQueueSync(g_queue));
+    const double vec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    double scalar_s = 0;
+    bool same = true;
+    std::vector<uint16_t> ref(static_cast<size_t>(n)), vec(static_cast<size_t>(n));
+    CK(cnrtMemcpy(vec.data(), d_vec, n * 2, cnrtMemcpyDevToHost));
+    if (with_scalar) {
+        t0 = std::chrono::steady_clock::now();
+        BinaryForwardKernel<T><<<kDim, cnrtFuncTypeBlock, g_queue>>>(reinterpret_cast<T *>(d_scalar),
+                                                                     reinterpret_cast<const T *>(da),
+                                                                     reinterpret_cast<const T *>(db), op, meta, n);
+        CK(cnrtQueueSync(g_queue));
+        scalar_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CK(cnrtMemcpy(ref.data(), d_scalar, n * 2, cnrtMemcpyDevToHost));
+        same = memcmp(ref.data(), vec.data(), static_cast<size_t>(n) * 2) == 0;
+    }
+    if (with_scalar) {
+        printf(
+            "%s %-3s n=%10lld | scalar %8.3f s (%.3f G elem/s) | vec %8.4f s (%.3f G elem/s) | speedup %6.0fx | %s%s\n",
+            tname, OpName(op), (long long)n, scalar_s, n / scalar_s / 1e9, vec_s, n / vec_s / 1e9, scalar_s / vec_s,
+            same ? "identical" : "DIFFER", handled ? "" : "  [vector path NOT taken]");
+    } else {
+        printf("%s %-3s n=%10lld | scalar   (not run)             | vec %8.4f s (%.3f G elem/s) | %s%s\n", tname,
+               OpName(op), (long long)n, vec_s, n / vec_s / 1e9, "", handled ? "" : "  [vector path NOT taken]");
+    }
+    g_failures += (same && handled) ? 0 : 1;
+    cnrtFree(da);
+    cnrtFree(db);
+    cnrtFree(d_scalar);
+    cnrtFree(d_vec);
+}
+
+static int RunBench() {
+    const int64_t lora_cattn_b80 = 5120LL * 2304; // 单卡 batch 80 时 LoRA 的 base + lora_out（c_attn）
+    const int64_t lora_fc_b80 = 5120LL * 3072;    // 同上，c_fc
+    Bench<bfloat16_t>("bf16", true, MluBinaryOp::kAdd, 640LL * 2304, true);
+    Bench<bfloat16_t>("bf16", true, MluBinaryOp::kAdd, lora_cattn_b80, false);
+    Bench<bfloat16_t>("bf16", true, MluBinaryOp::kMul, lora_fc_b80, false);
+    Bench<half>("fp16", false, MluBinaryOp::kAdd, 640LL * 2304, true);
+    return g_failures;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const char *mode = argc > 1 ? argv[1] : "check";
+    CK(cnrtSetDevice(0));
+    CK(cnrtQueueCreate(&g_queue));
+    printf("fast path %s\n", infini_train::kernels::mlu::FastPathEnabled()
+                                 ? "ON (BinaryForwardLaunch uses the vector kernel)"
+                                 : "OFF (BinaryForwardLaunch uses the scalar kernel)");
+    int failures = 0;
+    if (strcmp(mode, "bench") == 0) {
+        failures = RunBench();
+    } else if (strcmp(mode, "all") == 0) {
+        failures = RunCheck() + RunBench();
+    } else {
+        failures = RunCheck();
+    }
+    printf("elementwise16 vec check: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    CK(cnrtQueueDestroy(g_queue));
+    return failures == 0 ? 0 : 1;
+}

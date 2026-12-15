@@ -1,0 +1,1017 @@
+// Tier-1 向量化算子独立回归与性能对拍测试：直接包含生产 .mlu 文件，同卡对照标量 kernel 与向量 kernel。
+//
+// 编译（在容器内仓库根目录执行）：
+//   cncc -std=c++17 -o /tmp/tier1_vec_test backends/mlu/tests/tier1_vec_test.mlu \
+//     -Ibackends/mlu/src/kernels -Ibackends/mlu/src -I/usr/local/neuware/include \
+//     -L/usr/local/neuware/lib64 -lcnrt -lstdc++ -lm -lpthread
+//
+// 用法：tier1_vec_test [check|bench|all]
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <algorithm>
+#include <vector>
+
+#define kDefaultTaskCount kDef_ag
+#define kDim kDim_ag
+#include "accumulate_grad.mlu"
+#undef kDefaultTaskCount
+#undef kDim
+#include "accumulate_grad_vec.mlu"
+
+#define kDefaultTaskCount kDef_ew
+#define kDim kDim_ew
+#include "elementwise.mlu"
+#undef kDefaultTaskCount
+#undef kDim
+#include "elementwise_vec.mlu"
+
+#define kDefaultTaskCount kDef_emb
+#include "embedding.mlu"
+#undef kDefaultTaskCount
+#include "embedding_vec.mlu"
+
+#define kDefaultTaskCount kDef_ln
+#define kDim kDim_ln
+#include "layernorm.mlu"
+#undef kDefaultTaskCount
+#undef kDim
+#include "layernorm_vec.mlu"
+
+#include "reduction.mlu"
+#include "reduction_vec.mlu"
+
+#define kDefaultTaskCount kDef_sm
+#define kDim kDim_sm
+#include "softmax.mlu"
+#undef kDefaultTaskCount
+#undef kDim
+#include "softmax_vec.mlu"
+
+#define kDefaultTaskCount kDef_tf
+#define kDim kDim_tf
+#include "transform.mlu"
+#undef kDefaultTaskCount
+#undef kDim
+#include "transform_vec.mlu"
+
+#define CK(x)                                                                                                          \
+    do {                                                                                                               \
+        cnrtRet_t _r = (x);                                                                                            \
+        if (_r != cnrtSuccess) {                                                                                       \
+            fprintf(stderr, "CNRT error %d at %s:%d\n", (int)_r, __FILE__, __LINE__);                                  \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+
+namespace {
+using namespace infini_train::kernels::mlu;
+
+cnrtQueue_t g_q = nullptr;
+int g_pass = 0;
+int g_fail = 0;
+
+uint32_t g_rng = 0x12345678u;
+uint32_t NextU32() {
+    uint32_t x = g_rng;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    g_rng = x;
+    return x;
+}
+float RandF(float lo = -2.0f, float hi = 2.0f) {
+    return lo + (hi - lo) * (static_cast<float>(NextU32() & 0xFFFFFFu) / static_cast<float>(0x1000000u));
+}
+
+double NowMs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+}
+
+uint32_t F2U(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    return u;
+}
+float U2F(uint32_t u) {
+    float x;
+    memcpy(&x, &u, 4);
+    return x;
+}
+
+template <typename T> float ToF32Host(T v) { return static_cast<float>(v); }
+
+void ReportExact(const char *name, const void *ref, const void *got, size_t nbytes) {
+    const uint8_t *a = static_cast<const uint8_t *>(ref);
+    const uint8_t *b = static_cast<const uint8_t *>(got);
+    size_t bad = 0;
+    size_t first = 0;
+    for (size_t i = 0; i < nbytes; ++i) {
+        if (a[i] != b[i]) {
+            if (bad == 0) {
+                first = i;
+            }
+            ++bad;
+        }
+    }
+    if (bad == 0) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        printf("FAIL [exact] %-48s bad_bytes=%zu/%zu first=%zu (ref=0x%02x got=0x%02x)\n", name, bad, nbytes, first,
+               a[first], b[first]);
+    }
+}
+
+template <typename T>
+void ReportTol(const char *name, const T *ref, const T *got, size_t n, float atol, float rtol, int max_ulp_limit = -1) {
+    size_t bad = 0;
+    size_t worst_i = 0;
+    float max_abs = 0.0f;
+    float max_rel = 0.0f;
+    int max_ulp = 0;
+    for (size_t i = 0; i < n; ++i) {
+        float r = ToF32Host(ref[i]);
+        float g = ToF32Host(got[i]);
+        bool r_nan = isnan(r), g_nan = isnan(g);
+        if (r_nan || g_nan) {
+            if (!(r_nan && g_nan)) {
+                ++bad;
+                worst_i = i;
+            }
+            continue;
+        }
+        if (isinf(r) || isinf(g)) {
+            if (r != g) {
+                ++bad;
+                worst_i = i;
+            }
+            continue;
+        }
+        float ad = fabsf(r - g);
+        float rd = ad / (fabsf(r) + 1e-12f);
+        if (ad > max_abs) {
+            max_abs = ad;
+            worst_i = i;
+        }
+        if (rd > max_rel) {
+            max_rel = rd;
+        }
+        bool ok = (ad <= atol + rtol * fabsf(r));
+        if constexpr (sizeof(T) == 4) {
+            int ulp = abs(static_cast<int>(F2U(r)) - static_cast<int>(F2U(g)));
+            if ((r == 0.0f && g == 0.0f)) {
+                ulp = 0;
+            }
+            if (ulp > max_ulp) {
+                max_ulp = ulp;
+            }
+            if (max_ulp_limit >= 0 && ulp > max_ulp_limit && !ok) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            ++bad;
+        }
+    }
+    if (bad == 0) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        printf("FAIL [tol]   %-48s bad=%zu/%zu max_abs=%.3e max_rel=%.3e max_ulp=%d worst[%zu]=(ref=%.7g got=%.7g)\n",
+               name, bad, n, max_abs, max_rel, max_ulp, worst_i, ToF32Host(ref[worst_i]), ToF32Host(got[worst_i]));
+    }
+}
+
+template <typename T> MluScalarType TagOf();
+template <> MluScalarType TagOf<float>() { return MluScalarType::kF32; }
+template <> MluScalarType TagOf<bfloat16_t>() { return MluScalarType::kBF16; }
+template <> MluScalarType TagOf<half>() { return MluScalarType::kF16; }
+
+// ---------------- 1. Embedding Forward & Backward ----------------
+template <typename T> void TestEmbedding(const char *tname) {
+    const int64_t dims[] = {1, 3, 63, 64, 127, 128, 768};
+    const int64_t vocab = 257;
+    const int64_t ntok = 173;
+    std::vector<int64_t> h_ids(ntok);
+    for (int64_t i = 0; i < ntok; ++i) {
+        if (i == 5) {
+            h_ids[i] = -1;
+        } else if (i == 11) {
+            h_ids[i] = vocab;
+        } else if (i % 7 == 0) {
+            h_ids[i] = 13; // 重复命中同一行
+        } else {
+            h_ids[i] = NextU32() % vocab;
+        }
+    }
+    void *d_ids = nullptr;
+    CK(cnrtMalloc(&d_ids, ntok * sizeof(int64_t)));
+    CK(cnrtMemcpy(d_ids, h_ids.data(), ntok * sizeof(int64_t), cnrtMemcpyHostToDev));
+
+    for (int64_t D : dims) {
+        std::vector<T> h_w(vocab * D), h_go(ntok * D);
+        for (auto &v : h_w) { v = static_cast<T>(RandF()); }
+        for (auto &v : h_go) { v = static_cast<T>(RandF()); }
+        void *d_w = nullptr, *d_os = nullptr, *d_ov = nullptr, *d_go = nullptr, *d_gws = nullptr, *d_gwv = nullptr;
+        CK(cnrtMalloc(&d_w, vocab * D * sizeof(T)));
+        CK(cnrtMalloc(&d_os, ntok * D * sizeof(T)));
+        CK(cnrtMalloc(&d_ov, ntok * D * sizeof(T)));
+        CK(cnrtMalloc(&d_go, ntok * D * sizeof(T)));
+        CK(cnrtMalloc(&d_gws, vocab * D * sizeof(T)));
+        CK(cnrtMalloc(&d_gwv, vocab * D * sizeof(T)));
+        CK(cnrtMemcpy(d_w, h_w.data(), vocab * D * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(d_go, h_go.data(), ntok * D * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemset(d_os, 0x5A, ntok * D * sizeof(T)));
+        CK(cnrtMemset(d_ov, 0x5A, ntok * D * sizeof(T)));
+        CK(cnrtMemset(d_gws, 0, vocab * D * sizeof(T)));
+        CK(cnrtMemset(d_gwv, 0, vocab * D * sizeof(T)));
+
+        const cnrtDim3_t one = {1, 1, 1};
+        EmbeddingForwardKernel<T><<<one, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<const int64_t *>(d_ids), static_cast<T *>(d_os), static_cast<const T *>(d_w), ntok, D, vocab);
+        EmbeddingForwardVecLaunch(d_ids, d_ov, d_w, ntok, D, vocab, static_cast<int>(sizeof(T)), g_q);
+        EmbeddingBackwardKernelV2<T><<<one, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<const int64_t *>(d_ids), static_cast<const T *>(d_go), static_cast<T *>(d_gws), ntok, D, vocab);
+        EmbeddingBackwardVecLaunch(d_ids, d_go, d_gwv, ntok, D, vocab, TagOf<T>(), g_q);
+        CK(cnrtQueueSync(g_q));
+
+        std::vector<T> hs(ntok * D), hv(ntok * D), gs(vocab * D), gv(vocab * D);
+        CK(cnrtMemcpy(hs.data(), d_os, ntok * D * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), d_ov, ntok * D * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gs.data(), d_gws, vocab * D * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gv.data(), d_gwv, vocab * D * sizeof(T), cnrtMemcpyDevToHost));
+
+        char name[96];
+        snprintf(name, sizeof(name), "EmbFwd_%s_D%lld", tname, (long long)D);
+        ReportExact(name, hs.data(), hv.data(), ntok * D * sizeof(T));
+        snprintf(name, sizeof(name), "EmbBwd_%s_D%lld", tname, (long long)D);
+        ReportExact(name, gs.data(), gv.data(), vocab * D * sizeof(T));
+
+        cnrtFree(d_w);
+        cnrtFree(d_os);
+        cnrtFree(d_ov);
+        cnrtFree(d_go);
+        cnrtFree(d_gws);
+        cnrtFree(d_gwv);
+    }
+    cnrtFree(d_ids);
+}
+
+// ---------------- 2. AccumulateGrad & AdamAccumulateGrad ----------------
+template <typename T> void TestAccumAdam(const char *tname) {
+    const int64_t sizes[] = {1, 63, 64, 127, 128, 129, 8193, 20003};
+    const cnrtDim3_t kDimAg = {4, 8, 1};
+    for (int64_t n : sizes) {
+        std::vector<T> hg(n), hp(n), hm(n), hv(n);
+        for (int64_t i = 0; i < n; ++i) {
+            hg[i] = static_cast<T>(RandF(-1.0f, 1.0f));
+            hp[i] = static_cast<T>(RandF(-2.0f, 2.0f));
+            hm[i] = static_cast<T>(RandF(-0.5f, 0.5f));
+            hv[i] = static_cast<T>(RandF(0.01f, 1.0f));
+        }
+        void *dg = nullptr, *dps = nullptr, *dpv = nullptr, *dms = nullptr, *dmv = nullptr, *dvs = nullptr,
+             *dvv = nullptr;
+        CK(cnrtMalloc(&dg, n * sizeof(T)));
+        CK(cnrtMalloc(&dps, n * sizeof(T)));
+        CK(cnrtMalloc(&dpv, n * sizeof(T)));
+        CK(cnrtMalloc(&dms, n * sizeof(T)));
+        CK(cnrtMalloc(&dmv, n * sizeof(T)));
+        CK(cnrtMalloc(&dvs, n * sizeof(T)));
+        CK(cnrtMalloc(&dvv, n * sizeof(T)));
+        CK(cnrtMemcpy(dg, hg.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dps, hp.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dpv, hp.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+
+        AccumulateGradKernel<T>
+            <<<kDimAg, cnrtFuncTypeBlock, g_q>>>(static_cast<const T *>(dg), -1e-4f, static_cast<T *>(dps), n);
+        AccumulateGradVecLaunch(dg, -1e-4f, dpv, TagOf<T>(), n, g_q);
+        CK(cnrtQueueSync(g_q));
+        std::vector<T> ps(n), pv(n);
+        CK(cnrtMemcpy(ps.data(), dps, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(pv.data(), dpv, n * sizeof(T), cnrtMemcpyDevToHost));
+        char name[96];
+        snprintf(name, sizeof(name), "AccumGrad_%s_n%lld", tname, (long long)n);
+        ReportExact(name, ps.data(), pv.data(), n * sizeof(T));
+
+        // Adam
+        CK(cnrtMemcpy(dps, hp.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dpv, hp.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dms, hm.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dmv, hm.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dvs, hv.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dvv, hv.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+
+        AdamAccumulateGradKernel<T><<<kDimAg, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<const T *>(dg), static_cast<T *>(dps), n, static_cast<T *>(dms), static_cast<T *>(dvs), 1e-3f,
+            0.9f, 0.999f, 1e-8f, 0.1f, 0.001f);
+        AdamAccumulateGradVecLaunch(dg, dpv, dmv, dvv, 1e-3f, 0.9f, 0.999f, 1e-8f, 0.1f, 0.001f, TagOf<T>(), n, g_q);
+        CK(cnrtQueueSync(g_q));
+        std::vector<T> ms(n), mv(n), vs(n), vv(n);
+        CK(cnrtMemcpy(ps.data(), dps, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(pv.data(), dpv, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(ms.data(), dms, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(mv.data(), dmv, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(vs.data(), dvs, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(vv.data(), dvv, n * sizeof(T), cnrtMemcpyDevToHost));
+
+        snprintf(name, sizeof(name), "Adam_m_%s_n%lld", tname, (long long)n);
+        ReportExact(name, ms.data(), mv.data(), n * sizeof(T));
+        snprintf(name, sizeof(name), "Adam_v_%s_n%lld", tname, (long long)n);
+        ReportExact(name, vs.data(), vv.data(), n * sizeof(T));
+        snprintf(name, sizeof(name), "Adam_p_%s_n%lld", tname, (long long)n);
+        float atol = (sizeof(T) == 4) ? 1e-6f : 1e-2f;
+        float rtol = (sizeof(T) == 4) ? 1e-6f : 1e-2f;
+        ReportTol(name, ps.data(), pv.data(), n, atol, rtol, (sizeof(T) == 4) ? 2 : -1);
+
+        cnrtFree(dg);
+        cnrtFree(dps);
+        cnrtFree(dpv);
+        cnrtFree(dms);
+        cnrtFree(dmv);
+        cnrtFree(dvs);
+        cnrtFree(dvv);
+    }
+}
+
+// ---------------- 3. Mask Forward & Backward ----------------
+template <typename T> void TestMask(const char *tname) {
+    struct Case {
+        bool lead;
+        int64_t mask_ext;
+        int64_t inner;
+        float fill;
+    };
+    const Case cases[] = {
+        {false, 17, 100, -1e9f},  // small tiled < 256
+        {false, 64, 64, -1e4f},   // small tiled
+        {false, 4096, 12, -1e4f}, // GPT-2 causal attention
+        {false, 16500, 2, -1e4f}, // multi-chunk per segment
+        {true, 100, 1, -1e4f},    // lead inner=1
+        {true, 37, 17, -1e4f},    // lead small inner
+        {true, 16, 768, -1e4f},   // lead large inner
+        {true, 3, 20000, -1e4f},  // lead multi-chunk inner
+    };
+    const cnrtDim3_t kDimM = {4, 4, 1};
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto &c = cases[ci];
+        const int64_t n = c.mask_ext * c.inner;
+        std::vector<T> hin(n), hm(c.mask_ext);
+        for (int64_t i = 0; i < n; ++i) { hin[i] = static_cast<T>(RandF(-10.0f, 10.0f)); }
+        if constexpr (sizeof(T) == 4) {
+            if (n > 5) {
+                hin[0] = static_cast<T>(U2F(0x7fc01234u)); // qNaN payload
+                hin[1] = static_cast<T>(U2F(0x80000000u)); // -0.0f
+                hin[2] = static_cast<T>(-__builtin_inff());
+            }
+        }
+        for (int64_t i = 0; i < c.mask_ext; ++i) {
+            hm[i] = (NextU32() % 3 == 0) ? static_cast<T>(1.0f) : static_cast<T>(0.0f);
+        }
+        void *din = nullptr, *dm = nullptr, *dos = nullptr, *dov = nullptr;
+        CK(cnrtMalloc(&din, n * sizeof(T)));
+        CK(cnrtMalloc(&dm, c.mask_ext * sizeof(T)));
+        CK(cnrtMalloc(&dos, n * sizeof(T)));
+        CK(cnrtMalloc(&dov, n * sizeof(T)));
+        CK(cnrtMemcpy(din, hin.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dm, hm.data(), c.mask_ext * sizeof(T), cnrtMemcpyHostToDev));
+
+        const T fv = static_cast<T>(c.fill);
+        const T one = static_cast<T>(1.0f);
+        uint32_t one_bits = 0, val_bits = 0;
+        memcpy(&one_bits, &one, sizeof(T));
+        memcpy(&val_bits, &fv, sizeof(T));
+
+        if (c.lead) {
+            MaskForwardKernel<T, true>
+                <<<kDimM, cnrtFuncTypeBlock, g_q>>>(static_cast<const T *>(din), static_cast<const T *>(dm),
+                                                    static_cast<T *>(dos), fv, c.mask_ext, c.inner, n);
+        } else {
+            MaskForwardKernel<T, false>
+                <<<kDimM, cnrtFuncTypeBlock, g_q>>>(static_cast<const T *>(din), static_cast<const T *>(dm),
+                                                    static_cast<T *>(dos), fv, c.mask_ext, c.inner, n);
+        }
+        MaskVecLaunch(din, dm, dov, one_bits, val_bits, c.lead, c.mask_ext, c.inner, n, static_cast<int>(sizeof(T)),
+                      g_q);
+        CK(cnrtQueueSync(g_q));
+        std::vector<T> hs(n), hv(n);
+        CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+        char name[96];
+        snprintf(name, sizeof(name), "MaskFwd_%s_c%zu", tname, ci);
+        ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+
+        // Backward
+        if (c.lead) {
+            MaskBackwardKernel<T, true><<<kDimM, cnrtFuncTypeBlock, g_q>>>(
+                static_cast<const T *>(din), static_cast<const T *>(dm), static_cast<T *>(dos), c.mask_ext, c.inner, n);
+        } else {
+            MaskBackwardKernel<T, false><<<kDimM, cnrtFuncTypeBlock, g_q>>>(
+                static_cast<const T *>(din), static_cast<const T *>(dm), static_cast<T *>(dos), c.mask_ext, c.inner, n);
+        }
+        MaskVecLaunch(din, dm, dov, one_bits, 0u, c.lead, c.mask_ext, c.inner, n, static_cast<int>(sizeof(T)), g_q);
+        CK(cnrtQueueSync(g_q));
+        CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "MaskBwd_%s_c%zu", tname, ci);
+        ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+
+        cnrtFree(din);
+        cnrtFree(dm);
+        cnrtFree(dos);
+        cnrtFree(dov);
+    }
+}
+
+// ---------------- 4. UnaryForward (Tanh, Exp, Sigmoid, Rsqrt, Neg, Reciprocal) ----------------
+template <typename T> void TestUnaryFwd(const char *tname) {
+    const int64_t n = 16503;
+    std::vector<T> hin(n);
+    const float specials[] = {
+        0.0f,
+        -0.0f,
+        1e-6f,
+        -1e-6f,
+        0.1f,
+        -0.1f,
+        0.2499f,
+        -0.2499f,
+        0.25f,
+        -0.25f,
+        0.2501f,
+        -0.2501f,
+        0.5f,
+        -0.5f,
+        1.0f,
+        -1.0f,
+        3.0f,
+        -3.0f,
+        9.9f,
+        -9.9f,
+        10.0f,
+        -10.0f,
+        50.0f,
+        -50.0f,
+        100.0f,
+        -100.0f,
+        1e-20f,
+        __builtin_inff(),
+        -__builtin_inff(),
+    };
+    const int nsp = static_cast<int>(sizeof(specials) / sizeof(specials[0]));
+    for (int64_t i = 0; i < n; ++i) {
+        if (i < nsp) {
+            hin[i] = static_cast<T>(specials[i]);
+        } else if (i == nsp) {
+            hin[i] = static_cast<T>(U2F(0x7fc00123u));
+        } else {
+            hin[i] = static_cast<T>(RandF(-12.0f, 12.0f));
+        }
+    }
+    const MluUnaryOp ops[] = {
+        MluUnaryOp::kTanh, MluUnaryOp::kNeg,     MluUnaryOp::kReciprocal,
+        MluUnaryOp::kExp,  MluUnaryOp::kSigmoid, MluUnaryOp::kRsqrt,
+    };
+    const char *op_names[] = {"Tanh", "Neg", "Recip", "Exp", "Sigmoid", "Rsqrt"};
+    const cnrtDim3_t kDimU = {4, 4, 1};
+
+    void *din = nullptr, *dos = nullptr, *dov = nullptr;
+    CK(cnrtMalloc(&din, n * sizeof(T)));
+    CK(cnrtMalloc(&dos, n * sizeof(T)));
+    CK(cnrtMalloc(&dov, n * sizeof(T)));
+
+    for (int oi = 0; oi < 6; ++oi) {
+        std::vector<T> cur = hin;
+        if (ops[oi] == MluUnaryOp::kRsqrt) {
+            for (int64_t i = 0; i < n; ++i) {
+                float v = ToF32Host(cur[i]);
+                if (!isnan(v) && v <= 0.0f) {
+                    cur[i] = static_cast<T>(fabsf(v) + 0.01f);
+                }
+            }
+        }
+        if (ops[oi] == MluUnaryOp::kReciprocal) {
+            for (int64_t i = 0; i < n; ++i) {
+                float v = ToF32Host(cur[i]);
+                if (v == 0.0f) {
+                    cur[i] = static_cast<T>(0.5f);
+                }
+            }
+        }
+        CK(cnrtMemcpy(din, cur.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        UnaryForwardKernel<T>
+            <<<kDimU, cnrtFuncTypeBlock, g_q>>>(static_cast<T *>(dos), static_cast<const T *>(din), ops[oi], n);
+        UnaryForwardVecLaunch(dov, din, ops[oi], TagOf<T>(), n, g_q);
+        CK(cnrtQueueSync(g_q));
+        std::vector<T> hs(n), hv(n);
+        CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+        char name[96];
+        snprintf(name, sizeof(name), "UnaryFwd_%s_%s", op_names[oi], tname);
+        if (ops[oi] == MluUnaryOp::kNeg || ops[oi] == MluUnaryOp::kReciprocal) {
+            ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+        } else {
+            float atol = (sizeof(T) == 4) ? 1e-6f : 1e-2f;
+            float rtol = (sizeof(T) == 4) ? 5e-7f : 1e-2f;
+            ReportTol(name, hs.data(), hv.data(), n, atol, rtol, (sizeof(T) == 4) ? 4 : -1);
+        }
+    }
+    cnrtFree(din);
+    cnrtFree(dos);
+    cnrtFree(dov);
+}
+
+// ---------------- 5. 16-bit Scalar / BinaryBwd / UnaryBwd / Pow3 ----------------
+template <typename T> void TestEw16Extra(const char *tname) {
+    const int64_t n = 16513;
+    std::vector<T> ha(n), hb(n), hg(n);
+    for (int64_t i = 0; i < n; ++i) {
+        ha[i] = static_cast<T>(RandF(-2.0f, 2.0f));
+        hb[i] = static_cast<T>(RandF(0.25f, 2.0f));
+        hg[i] = static_cast<T>(RandF(-2.0f, 2.0f));
+    }
+    void *da = nullptr, *db = nullptr, *dg = nullptr, *dos = nullptr, *dov = nullptr, *dbs = nullptr, *dbv = nullptr;
+    CK(cnrtMalloc(&da, n * sizeof(T)));
+    CK(cnrtMalloc(&db, n * sizeof(T)));
+    CK(cnrtMalloc(&dg, n * sizeof(T)));
+    CK(cnrtMalloc(&dos, n * sizeof(T)));
+    CK(cnrtMalloc(&dov, n * sizeof(T)));
+    CK(cnrtMalloc(&dbs, n * sizeof(T)));
+    CK(cnrtMalloc(&dbv, n * sizeof(T)));
+    CK(cnrtMemcpy(da, ha.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+    CK(cnrtMemcpy(db, hb.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+    CK(cnrtMemcpy(dg, hg.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+    const cnrtDim3_t kDimE = {4, 4, 1};
+    std::vector<T> hs(n), hv(n);
+    char name[96];
+
+    // Scalar fwd/bwd
+    for (MluBinaryOp op : {MluBinaryOp::kAdd, MluBinaryOp::kMul}) {
+        ScalarForwardKernel<T>
+            <<<kDimE, cnrtFuncTypeBlock, g_q>>>(static_cast<T *>(dos), static_cast<const T *>(da), 0.125f, op, n);
+        ScalarForwardVecLaunch16(dov, da, 0.125f, op, TagOf<T>(), n, g_q);
+        CK(cnrtQueueSync(g_q));
+        CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "ScalarFwd16_%s_op%d", tname, (int)op);
+        ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+
+        ScalarBackwardKernel<T>
+            <<<kDimE, cnrtFuncTypeBlock, g_q>>>(static_cast<T *>(dos), static_cast<const T *>(dg), 0.125f, op, n);
+        ScalarBackwardVecLaunch16(dov, dg, 0.125f, op, TagOf<T>(), n, g_q);
+        CK(cnrtQueueSync(g_q));
+        CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "ScalarBwd16_%s_op%d", tname, (int)op);
+        ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+    }
+
+    // Pow3 fwd/bwd
+    PowForwardKernel<T>
+        <<<kDimE, cnrtFuncTypeBlock, g_q>>>(static_cast<T *>(dos), static_cast<const T *>(da), 3.0f, false, n);
+    PowForwardVecLaunch16(dov, da, 3.0f, false, TagOf<T>(), n, g_q);
+    CK(cnrtQueueSync(g_q));
+    CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+    snprintf(name, sizeof(name), "Pow3Fwd16_%s", tname);
+    ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+
+    PowBackwardKernel<T><<<kDimE, cnrtFuncTypeBlock, g_q>>>(static_cast<T *>(dos), static_cast<const T *>(dg),
+                                                            static_cast<const T *>(da), 3.0f, false, n);
+    PowBackwardVecLaunch16(dov, dg, da, 3.0f, false, TagOf<T>(), n, g_q);
+    CK(cnrtQueueSync(g_q));
+    CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+    snprintf(name, sizeof(name), "Pow3Bwd16_%s", tname);
+    ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+
+    // UnaryBwd16
+    for (MluUnaryOp op : {MluUnaryOp::kNeg, MluUnaryOp::kExp, MluUnaryOp::kTanh, MluUnaryOp::kReciprocal}) {
+        UnaryBackwardKernel<T><<<kDimE, cnrtFuncTypeBlock, g_q>>>(static_cast<T *>(dos), static_cast<const T *>(dg),
+                                                                  static_cast<const T *>(db), op, n);
+        UnaryBackwardVecLaunch16(dov, dg, db, op, TagOf<T>(), n, g_q);
+        CK(cnrtQueueSync(g_q));
+        CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "UnaryBwd16_%s_op%d", tname, (int)op);
+        ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+    }
+
+    // BinaryBwd16 (no-bcast + prefix-bcast)
+    MluBroadcastMeta m_same{};
+    m_same.ndim = 1;
+    m_same.a_shape[0] = m_same.b_shape[0] = n;
+    m_same.a_strides[0] = m_same.b_strides[0] = m_same.out_strides[0] = 1;
+    for (MluBinaryOp op : {MluBinaryOp::kAdd, MluBinaryOp::kSub, MluBinaryOp::kMul, MluBinaryOp::kDiv}) {
+        BinaryBackwardNoBroadcastKernel<T><<<kDimE, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<T *>(dos), static_cast<T *>(dbs), static_cast<const T *>(dg), static_cast<const T *>(da),
+            static_cast<const T *>(db), op, n);
+        BinaryBackwardVecLaunch16(dov, dbv, dg, da, db, op, m_same, n, n, n, TagOf<T>(), g_q);
+        CK(cnrtQueueSync(g_q));
+        CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "BinBwd16_sameA_%s_op%d", tname, (int)op);
+        ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+        CK(cnrtMemcpy(hs.data(), dbs, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dbv, n * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "BinBwd16_sameB_%s_op%d", tname, (int)op);
+        ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+    }
+
+    // Prefix broadcast [13, 129] + [1, 129]
+    const int64_t R = 13, C = 129, NB = R * C;
+    MluBroadcastMeta m_bc{};
+    m_bc.ndim = 2;
+    m_bc.a_shape[0] = R;
+    m_bc.a_shape[1] = C;
+    m_bc.b_shape[0] = 1;
+    m_bc.b_shape[1] = C;
+    m_bc.a_strides[0] = m_bc.out_strides[0] = C;
+    m_bc.a_strides[1] = m_bc.out_strides[1] = 1;
+    m_bc.b_strides[0] = C;
+    m_bc.b_strides[1] = 1;
+    for (MluBinaryOp op : {MluBinaryOp::kAdd, MluBinaryOp::kSub, MluBinaryOp::kMul, MluBinaryOp::kDiv}) {
+        BinaryBackwardReduceKernel<T, true><<<kDimE, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<T *>(dos), static_cast<const T *>(dg), static_cast<const T *>(da), static_cast<const T *>(db),
+            op, m_bc, NB, NB);
+        BinaryBackwardReduceKernel<T, false><<<kDimE, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<T *>(dbs), static_cast<const T *>(dg), static_cast<const T *>(da), static_cast<const T *>(db),
+            op, m_bc, C, NB);
+        BinaryBackwardVecLaunch16(dov, dbv, dg, da, db, op, m_bc, NB, C, NB, TagOf<T>(), g_q);
+        CK(cnrtQueueSync(g_q));
+        CK(cnrtMemcpy(hs.data(), dos, NB * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, NB * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "BinBwd16_bcastA_%s_op%d", tname, (int)op);
+        ReportExact(name, hs.data(), hv.data(), NB * sizeof(T));
+        CK(cnrtMemcpy(hs.data(), dbs, C * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dbv, C * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "BinBwd16_bcastB_%s_op%d", tname, (int)op);
+        ReportExact(name, hs.data(), hv.data(), C * sizeof(T));
+    }
+
+    cnrtFree(da);
+    cnrtFree(db);
+    cnrtFree(dg);
+    cnrtFree(dos);
+    cnrtFree(dov);
+    cnrtFree(dbs);
+    cnrtFree(dbv);
+}
+
+// ---------------- 6. Softmax Forward & Backward ----------------
+template <typename T> void TestSoftmax(const char *tname) {
+    struct Case {
+        int64_t rows;
+        int64_t axis;
+        bool causal;
+    };
+    const Case cases[] = {
+        {1, 7, false},    {5, 64, true},    {65, 64, true},   {300, 64, true},   {70, 128, false},
+        {70, 256, false}, {16, 257, false}, {16, 768, false}, {4, 17000, false},
+    };
+    const cnrtDim3_t kDimS = {4, 4, 1};
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto &c = cases[ci];
+        const int64_t n = c.rows * c.axis;
+        std::vector<T> hin(n), hgo(n);
+        for (int64_t r = 0; r < c.rows; ++r) {
+            for (int64_t j = 0; j < c.axis; ++j) {
+                float v = RandF(-5.0f, 5.0f);
+                if (c.causal && j > (r % c.axis)) {
+                    v = -1e4f;
+                }
+                hin[r * c.axis + j] = static_cast<T>(v);
+                hgo[r * c.axis + j] = static_cast<T>(RandF(-1.0f, 1.0f));
+            }
+        }
+        void *din = nullptr, *dgo = nullptr, *dos = nullptr, *dov = nullptr, *dgs = nullptr, *dgv = nullptr;
+        CK(cnrtMalloc(&din, n * sizeof(T)));
+        CK(cnrtMalloc(&dgo, n * sizeof(T)));
+        CK(cnrtMalloc(&dos, n * sizeof(T)));
+        CK(cnrtMalloc(&dov, n * sizeof(T)));
+        CK(cnrtMalloc(&dgs, n * sizeof(T)));
+        CK(cnrtMalloc(&dgv, n * sizeof(T)));
+        CK(cnrtMemcpy(din, hin.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dgo, hgo.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+
+        SoftmaxForwardKernel<T>
+            <<<kDimS, cnrtFuncTypeBlock, g_q>>>(static_cast<T *>(dos), static_cast<const T *>(din), c.rows, c.axis, 1);
+        SoftmaxForwardVecLaunch(dov, din, c.rows, c.axis, 1, TagOf<T>(), g_q);
+        SoftmaxBackwardKernel<T><<<kDimS, cnrtFuncTypeBlock, g_q>>>(static_cast<T *>(dgs), static_cast<const T *>(dgo),
+                                                                    static_cast<const T *>(dos), c.rows, c.axis, 1);
+        SoftmaxBackwardVecLaunch(dgv, dgo, dos, c.rows, c.axis, 1, TagOf<T>(), g_q);
+        CK(cnrtQueueSync(g_q));
+
+        std::vector<T> hs(n), hv(n);
+        char name[96];
+        CK(cnrtMemcpy(hs.data(), dos, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, n * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "SoftmaxFwd_%s_%lldx%lld", tname, (long long)c.rows, (long long)c.axis);
+        float atol = (sizeof(T) == 4) ? 2e-6f : 1e-2f;
+        float rtol = (sizeof(T) == 4) ? 2e-6f : 2e-2f;
+        ReportTol(name, hs.data(), hv.data(), n, atol, rtol);
+
+        CK(cnrtMemcpy(hs.data(), dgs, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dgv, n * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "SoftmaxBwd_%s_%lldx%lld", tname, (long long)c.rows, (long long)c.axis);
+        if (c.axis <= 256) {
+            ReportExact(name, hs.data(), hv.data(), n * sizeof(T));
+        } else {
+            ReportTol(name, hs.data(), hv.data(), n, (sizeof(T) == 4) ? 5e-6f : 1e-2f,
+                      (sizeof(T) == 4) ? 5e-6f : 2e-2f);
+        }
+
+        cnrtFree(din);
+        cnrtFree(dgo);
+        cnrtFree(dos);
+        cnrtFree(dov);
+        cnrtFree(dgs);
+        cnrtFree(dgv);
+    }
+}
+
+// ---------------- 7. LayerNorm Forward & Backward ----------------
+template <typename T> void TestLayerNorm(const char *tname) {
+    struct Case {
+        int64_t toks;
+        int64_t dim;
+    };
+    const Case cases[] = {{1, 17}, {7, 64}, {35, 128}, {64, 768}, {3, 9000}};
+    const cnrtDim3_t kDimL = {4, 4, 1};
+    const cnrtDim3_t kOne = {1, 1, 1};
+    for (const auto &c : cases) {
+        const int64_t n = c.toks * c.dim;
+        std::vector<T> hx(n), hg(n), hw(c.dim), hb(c.dim);
+        for (auto &v : hx) { v = static_cast<T>(RandF(-3.0f, 3.0f)); }
+        for (auto &v : hg) { v = static_cast<T>(RandF(-1.0f, 1.0f)); }
+        for (auto &v : hw) { v = static_cast<T>(RandF(0.5f, 1.5f)); }
+        for (auto &v : hb) { v = static_cast<T>(RandF(-0.5f, 0.5f)); }
+        void *dx, *dg, *dw, *db, *dms, *dmv, *drs, *drv, *dys, *dyv, *dgis, *dgiv, *dgws, *dgwv, *dgbs, *dgbv;
+        CK(cnrtMalloc(&dx, n * sizeof(T)));
+        CK(cnrtMalloc(&dg, n * sizeof(T)));
+        CK(cnrtMalloc(&dw, c.dim * sizeof(T)));
+        CK(cnrtMalloc(&db, c.dim * sizeof(T)));
+        CK(cnrtMalloc(&dms, c.toks * sizeof(float)));
+        CK(cnrtMalloc(&dmv, c.toks * sizeof(float)));
+        CK(cnrtMalloc(&drs, c.toks * sizeof(float)));
+        CK(cnrtMalloc(&drv, c.toks * sizeof(float)));
+        CK(cnrtMalloc(&dys, n * sizeof(T)));
+        CK(cnrtMalloc(&dyv, n * sizeof(T)));
+        CK(cnrtMalloc(&dgis, n * sizeof(T)));
+        CK(cnrtMalloc(&dgiv, n * sizeof(T)));
+        CK(cnrtMalloc(&dgws, c.dim * sizeof(T)));
+        CK(cnrtMalloc(&dgwv, c.dim * sizeof(T)));
+        CK(cnrtMalloc(&dgbs, c.dim * sizeof(T)));
+        CK(cnrtMalloc(&dgbv, c.dim * sizeof(T)));
+        CK(cnrtMemcpy(dx, hx.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dg, hg.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dw, hw.data(), c.dim * sizeof(T), cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(db, hb.data(), c.dim * sizeof(T), cnrtMemcpyHostToDev));
+
+        LayerNormForwardKernel<T><<<kDimL, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<const T *>(dx), static_cast<const T *>(dw), static_cast<const T *>(db),
+            static_cast<float *>(dms), static_cast<float *>(drs), static_cast<T *>(dys), 1e-5f, c.toks, c.dim);
+        LayerNormForwardVecLaunch(dx, dw, db, static_cast<float *>(dmv), static_cast<float *>(drv), dyv, 1e-5f, c.toks,
+                                  c.dim, TagOf<T>(), g_q);
+
+        LayerNormInputGradKernel<T><<<kDimL, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<const T *>(dx), static_cast<const T *>(dg), static_cast<const float *>(dms),
+            static_cast<const float *>(drs), static_cast<const T *>(dw), static_cast<T *>(dgis), c.toks, c.dim);
+        LayerNormInputGradVecLaunch(dx, dg, static_cast<const float *>(dms), static_cast<const float *>(drs), dw, dgiv,
+                                    c.toks, c.dim, TagOf<T>(), g_q);
+
+        LayerNormParameterGradKernel<T><<<kOne, cnrtFuncTypeBlock, g_q>>>(
+            static_cast<const T *>(dx), static_cast<const T *>(dg), static_cast<const float *>(dms),
+            static_cast<const float *>(drs), static_cast<T *>(dgws), static_cast<T *>(dgbs), c.toks, c.dim);
+        LayerNormParameterGradVecLaunch(dgwv, dgbv, dx, dg, static_cast<const float *>(dms),
+                                        static_cast<const float *>(drs), c.toks, c.dim, TagOf<T>(), g_q);
+        CK(cnrtQueueSync(g_q));
+
+        std::vector<T> ys(n), yv(n), gis(n), giv(n), gws(c.dim), gwv(c.dim), gbs(c.dim), gbv(c.dim);
+        std::vector<float> ms(c.toks), mv(c.toks), rs(c.toks), rv(c.toks);
+        CK(cnrtMemcpy(ys.data(), dys, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(yv.data(), dyv, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(ms.data(), dms, c.toks * sizeof(float), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(mv.data(), dmv, c.toks * sizeof(float), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(rs.data(), drs, c.toks * sizeof(float), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(rv.data(), drv, c.toks * sizeof(float), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gis.data(), dgis, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(giv.data(), dgiv, n * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gws.data(), dgws, c.dim * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gwv.data(), dgwv, c.dim * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gbs.data(), dgbs, c.dim * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gbv.data(), dgbv, c.dim * sizeof(T), cnrtMemcpyDevToHost));
+
+        char name[96];
+        float atol = (sizeof(T) == 4) ? 5e-5f : 2e-2f;
+        float rtol = (sizeof(T) == 4) ? 5e-5f : 2e-2f;
+        snprintf(name, sizeof(name), "LNFwd_y_%s_%lldx%lld", tname, (long long)c.toks, (long long)c.dim);
+        ReportTol(name, ys.data(), yv.data(), n, atol, rtol);
+        snprintf(name, sizeof(name), "LNFwd_mean_%s_%lldx%lld", tname, (long long)c.toks, (long long)c.dim);
+        ReportTol(name, ms.data(), mv.data(), c.toks, 1e-5f, 1e-5f);
+        snprintf(name, sizeof(name), "LNFwd_rstd_%s_%lldx%lld", tname, (long long)c.toks, (long long)c.dim);
+        ReportTol(name, rs.data(), rv.data(), c.toks, 1e-5f, 1e-5f);
+        snprintf(name, sizeof(name), "LNBwd_gi_%s_%lldx%lld", tname, (long long)c.toks, (long long)c.dim);
+        ReportTol(name, gis.data(), giv.data(), n, atol, rtol);
+        snprintf(name, sizeof(name), "LNBwd_gw_%s_%lldx%lld", tname, (long long)c.toks, (long long)c.dim);
+        ReportExact(name, gws.data(), gwv.data(), c.dim * sizeof(T));
+        snprintf(name, sizeof(name), "LNBwd_gb_%s_%lldx%lld", tname, (long long)c.toks, (long long)c.dim);
+        ReportExact(name, gbs.data(), gbv.data(), c.dim * sizeof(T));
+
+        cnrtFree(dx);
+        cnrtFree(dg);
+        cnrtFree(dw);
+        cnrtFree(db);
+        cnrtFree(dms);
+        cnrtFree(dmv);
+        cnrtFree(drs);
+        cnrtFree(drv);
+        cnrtFree(dys);
+        cnrtFree(dyv);
+        cnrtFree(dgis);
+        cnrtFree(dgiv);
+        cnrtFree(dgws);
+        cnrtFree(dgwv);
+        cnrtFree(dgbs);
+        cnrtFree(dgbv);
+    }
+}
+
+// ---------------- 8. Reduction Sum / Max ----------------
+template <typename T> void TestReduction(const char *tname) {
+    struct Case {
+        int64_t lines;
+        int64_t H;
+    };
+    const Case cases[] = {{1, 1}, {7, 17}, {16, 128}, {32, 12576}, {4, 20000}};
+    const cnrtDim3_t kDimR = {4, 4, 1};
+    for (const auto &c : cases) {
+        const int64_t n = c.lines * c.H;
+        std::vector<T> hx(n);
+        for (auto &v : hx) { v = static_cast<T>(RandF(-2.0f, 2.0f)); }
+        void *dx, *dos, *dov;
+        CK(cnrtMalloc(&dx, n * sizeof(T)));
+        CK(cnrtMalloc(&dos, c.lines * sizeof(T)));
+        CK(cnrtMalloc(&dov, c.lines * sizeof(T)));
+        CK(cnrtMemcpy(dx, hx.data(), n * sizeof(T), cnrtMemcpyHostToDev));
+        std::vector<T> hs(c.lines), hv(c.lines);
+        char name[96];
+
+        for (int is_mean : {0, 1}) {
+            SumForwardKernel<T><<<kDimR, cnrtFuncTypeBlock, g_q>>>(static_cast<const T *>(dx), static_cast<T *>(dos),
+                                                                   c.H, c.lines, is_mean);
+            SumForwardVecLaunch(dx, dov, c.H, c.lines, is_mean != 0, TagOf<T>(), g_q);
+            CK(cnrtQueueSync(g_q));
+            CK(cnrtMemcpy(hs.data(), dos, c.lines * sizeof(T), cnrtMemcpyDevToHost));
+            CK(cnrtMemcpy(hv.data(), dov, c.lines * sizeof(T), cnrtMemcpyDevToHost));
+            snprintf(name, sizeof(name), "%s_%s_%lldx%lld", is_mean ? "MeanFwd" : "SumFwd", tname, (long long)c.lines,
+                     (long long)c.H);
+            ReportTol(name, hs.data(), hv.data(), c.lines, (sizeof(T) == 4) ? 5e-4f : 0.25f,
+                      (sizeof(T) == 4) ? 1e-4f : 2e-2f);
+        }
+        MaxForwardKernel<T>
+            <<<kDimR, cnrtFuncTypeBlock, g_q>>>(static_cast<const T *>(dx), static_cast<T *>(dos), c.H, c.lines);
+        MaxForwardVecLaunch(dx, dov, c.H, c.lines, TagOf<T>(), g_q);
+        CK(cnrtQueueSync(g_q));
+        CK(cnrtMemcpy(hs.data(), dos, c.lines * sizeof(T), cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(hv.data(), dov, c.lines * sizeof(T), cnrtMemcpyDevToHost));
+        snprintf(name, sizeof(name), "MaxFwd_%s_%lldx%lld", tname, (long long)c.lines, (long long)c.H);
+        ReportExact(name, hs.data(), hv.data(), c.lines * sizeof(T));
+
+        cnrtFree(dx);
+        cnrtFree(dos);
+        cnrtFree(dov);
+    }
+}
+
+// ---------------- GPT-2 batch-80 / TP4 shape microbenchmarks ----------------
+void RunBench() {
+    printf("\n=== GPT-2 b80 / TP4 vector kernel latency benchmark (single call, ms) ===\n");
+    void *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr, *e = nullptr;
+    const size_t max_bytes = 50304ULL * 768ULL * sizeof(float);
+    CK(cnrtMalloc(&a, max_bytes));
+    CK(cnrtMalloc(&b, max_bytes));
+    CK(cnrtMalloc(&c, max_bytes));
+    CK(cnrtMalloc(&d, max_bytes));
+    CK(cnrtMalloc(&e, max_bytes));
+    CK(cnrtMemset(a, 0, max_bytes));
+    CK(cnrtMemset(b, 0, max_bytes));
+    CK(cnrtMemset(c, 0, max_bytes));
+    CK(cnrtMemset(d, 0, max_bytes));
+    CK(cnrtMemset(e, 0, max_bytes));
+
+    // Init 5120 valid token ids
+    std::vector<int64_t> ids(5120);
+    for (int i = 0; i < 5120; ++i) { ids[i] = (i * 97) % 50304; }
+    void *d_ids = nullptr;
+    CK(cnrtMalloc(&d_ids, 5120 * sizeof(int64_t)));
+    CK(cnrtMemcpy(d_ids, ids.data(), 5120 * sizeof(int64_t), cnrtMemcpyHostToDev));
+
+    auto bench = [&](const char *label, auto fn, int iters = 5) {
+        fn();
+        CK(cnrtQueueSync(g_q));
+        double t0 = NowMs();
+        for (int i = 0; i < iters; ++i) { fn(); }
+        CK(cnrtQueueSync(g_q));
+        printf("  %-44s %8.2f ms\n", label, (NowMs() - t0) / iters);
+    };
+
+    bench("EmbeddingForward FP32 (5120x768, V=50304)",
+          [&] { EmbeddingForwardVecLaunch(d_ids, b, a, 5120, 768, 50304, 4, g_q); });
+    bench("EmbeddingBackward FP32 (5120x768, V=50304)",
+          [&] { EmbeddingBackwardVecLaunch(d_ids, b, a, 5120, 768, 50304, MluScalarType::kF32, g_q); });
+    bench("ScalarForward BF16 (15.73M, NewGELU)",
+          [&] { ScalarForwardVecLaunch16(b, a, 0.5f, MluBinaryOp::kMul, MluScalarType::kBF16, 15728640, g_q); });
+    bench("TanhForward FP32 (15.73M, NewGELU)",
+          [&] { UnaryForwardVecLaunch(b, a, MluUnaryOp::kTanh, MluScalarType::kF32, 15728640, g_q); });
+    bench("TanhForward BF16 (15.73M, NewGELU)",
+          [&] { UnaryForwardVecLaunch(b, a, MluUnaryOp::kTanh, MluScalarType::kBF16, 15728640, g_q); });
+    bench("SoftmaxForward FP32 (61440x64, Attn)",
+          [&] { SoftmaxForwardVecLaunch(b, a, 61440, 64, 1, MluScalarType::kF32, g_q); });
+    bench("SoftmaxForward BF16 (61440x64, Attn)",
+          [&] { SoftmaxForwardVecLaunch(b, a, 61440, 64, 1, MluScalarType::kBF16, g_q); });
+    bench("SoftmaxBackward FP32 (61440x64, Attn)",
+          [&] { SoftmaxBackwardVecLaunch(c, b, a, 61440, 64, 1, MluScalarType::kF32, g_q); });
+    bench("LayerNormForward FP32 (5120x768)", [&] {
+        LayerNormForwardVecLaunch(a, c, d, (float *)e, (float *)e + 5120, b, 1e-5f, 5120, 768, MluScalarType::kF32,
+                                  g_q);
+    });
+    bench("LayerNormInputGrad FP32 (5120x768)", [&] {
+        LayerNormInputGradVecLaunch(a, b, (float *)e, (float *)e + 5120, c, d, 5120, 768, MluScalarType::kF32, g_q);
+    });
+    bench("MaskForward BF16 (3.93M, Attn 4096)",
+          [&] { MaskVecLaunch(a, b, c, 0x3f80u, 0xc61cu, false, 4096, 960, 3932160, 2, g_q); });
+    bench("MaskForward FP32 (32.2M, TP4 VPCE)",
+          [&] { MaskVecLaunch(a, b, c, 0x3f800000u, 0u, false, 32194560, 1, 32194560, 4, g_q); });
+    bench("AccumulateGrad FP32 (38.6M, wte)",
+          [&] { AccumulateGradVecLaunch(a, -1e-4f, b, MluScalarType::kF32, 50304 * 768, g_q); });
+    bench("AdamAccumulateGrad FP32 (38.6M, wte)", [&] {
+        AdamAccumulateGradVecLaunch(a, b, c, d, 1e-4f, 0.9f, 0.999f, 1e-8f, 0.1f, 0.001f, MluScalarType::kF32,
+                                    50304 * 768, g_q);
+    });
+    bench("SumForward FP32 (2560x12576, TP4 VPCE)",
+          [&] { SumForwardVecLaunch(a, b, 12576, 2560, false, MluScalarType::kF32, g_q); });
+
+    cnrtFree(d_ids);
+    cnrtFree(a);
+    cnrtFree(b);
+    cnrtFree(c);
+    cnrtFree(d);
+    cnrtFree(e);
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    bool do_check = true, do_bench = false;
+    if (argc > 1) {
+        if (strcmp(argv[1], "bench") == 0) {
+            do_check = false;
+            do_bench = true;
+        } else if (strcmp(argv[1], "all") == 0) {
+            do_check = true;
+            do_bench = true;
+        }
+    }
+    CK(cnrtQueueCreate(&g_q));
+    if (do_check) {
+        TestEmbedding<float>("f32");
+        TestEmbedding<bfloat16_t>("bf16");
+        TestEmbedding<half>("f16");
+        TestAccumAdam<float>("f32");
+        TestAccumAdam<bfloat16_t>("bf16");
+        TestAccumAdam<half>("f16");
+        TestMask<float>("f32");
+        TestMask<bfloat16_t>("bf16");
+        TestMask<half>("f16");
+        TestMask<int32_t>("i32");
+        TestMask<int16_t>("i16");
+        TestMask<int8_t>("i8");
+        TestUnaryFwd<float>("f32");
+        TestUnaryFwd<bfloat16_t>("bf16");
+        TestUnaryFwd<half>("f16");
+        TestEw16Extra<bfloat16_t>("bf16");
+        TestEw16Extra<half>("f16");
+        TestSoftmax<float>("f32");
+        TestSoftmax<bfloat16_t>("bf16");
+        TestSoftmax<half>("f16");
+        TestLayerNorm<float>("f32");
+        TestLayerNorm<bfloat16_t>("bf16");
+        TestLayerNorm<half>("f16");
+        TestReduction<float>("f32");
+        TestReduction<bfloat16_t>("bf16");
+        TestReduction<half>("f16");
+        printf("tier1 vec check: %s (passed=%d failed=%d)\n", g_fail == 0 ? "PASS" : "FAIL", g_pass, g_fail);
+    }
+    if (do_bench && g_fail == 0) {
+        RunBench();
+    }
+    CK(cnrtQueueDestroy(g_q));
+    return g_fail == 0 ? 0 : 1;
+}

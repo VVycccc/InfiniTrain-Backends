@@ -5,9 +5,11 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
 using infini_train::kernels::mlu::MluBinaryOp;
 using infini_train::kernels::mlu::MluBroadcastMeta;
 using infini_train::kernels::mlu::MluCompareOp;
@@ -133,6 +135,18 @@ __mlu_func__ float BinaryFwdEval(MluBinaryOp op, float a, float b) {
         return a * b;
     case MluBinaryOp::kDiv:
         return a / b;
+    case MluBinaryOp::kOr:
+        return (a != 0.0f || b != 0.0f) ? 1.0f : 0.0f;
+    case MluBinaryOp::kAnd:
+        return (a != 0.0f && b != 0.0f) ? 1.0f : 0.0f;
+    case MluBinaryOp::kGe:
+        return (a >= b) ? 1.0f : 0.0f;
+    case MluBinaryOp::kGt:
+        return (a > b) ? 1.0f : 0.0f;
+    case MluBinaryOp::kLe:
+        return (a <= b) ? 1.0f : 0.0f;
+    case MluBinaryOp::kLt:
+        return (a < b) ? 1.0f : 0.0f;
     }
     return 0.0f;
 }
@@ -147,6 +161,14 @@ __mlu_func__ float BinaryBwdEvalA(MluBinaryOp op, float g, float a, float b) {
         return g * b;
     case MluBinaryOp::kDiv:
         return g / b;
+    // kOr/kAnd 反向无意义（框架层 FATAL），返回 0 仅为 switch 完整
+    case MluBinaryOp::kOr:
+    case MluBinaryOp::kAnd:
+    case MluBinaryOp::kGe:
+    case MluBinaryOp::kGt:
+    case MluBinaryOp::kLe:
+    case MluBinaryOp::kLt:
+        return 0.0f;
     }
     return 0.0f;
 }
@@ -161,6 +183,14 @@ __mlu_func__ float BinaryBwdEvalB(MluBinaryOp op, float g, float a, float b) {
         return g * a;
     case MluBinaryOp::kDiv:
         return -g * a / (b * b);
+    // kOr/kAnd 反向无意义（框架层 FATAL），返回 0 仅为 switch 完整
+    case MluBinaryOp::kOr:
+    case MluBinaryOp::kAnd:
+    case MluBinaryOp::kGe:
+    case MluBinaryOp::kGt:
+    case MluBinaryOp::kLe:
+    case MluBinaryOp::kLt:
+        return 0.0f;
     }
     return 0.0f;
 }
@@ -383,6 +413,42 @@ __mlu_global__ void CompareScalarForwardKernel(bool *out, const T *in, T scalar,
 const cnrtDim3_t kDim = {4, 4, 1};
 const cnrtDim3_t kReduceDim = {4, 12, 1};
 
+// 整型标量二元：T 精确运算（对齐上游 CUDA scalar 系的 decltype 语义；
+// 浮点路径仍走 ScalarForwardKernel 的 float 中转，此处不影响）
+template <typename T>
+__mlu_global__ void ScalarForwardIntKernel(T *out, const T *in, T scalar, MluBinaryOp op, int64_t n) {
+    for (int64_t i = taskId; i < n; i += taskDim) {
+        T v = static_cast<T>(0);
+        switch (op) {
+        case MluBinaryOp::kAdd:
+            v = in[i] + scalar;
+            break;
+        case MluBinaryOp::kSub:
+            v = in[i] - scalar;
+            break;
+        case MluBinaryOp::kMul:
+            v = in[i] * scalar;
+            break;
+        case MluBinaryOp::kDiv:
+            v = (scalar == static_cast<T>(0)) ? static_cast<T>(0) : in[i] / scalar;
+            break;
+        case MluBinaryOp::kOr:
+            v = (in[i] != static_cast<T>(0) || scalar != static_cast<T>(0)) ? static_cast<T>(1) : static_cast<T>(0);
+            break;
+        case MluBinaryOp::kAnd:
+            v = (in[i] != static_cast<T>(0) && scalar != static_cast<T>(0)) ? static_cast<T>(1) : static_cast<T>(0);
+            break;
+        }
+        out[i] = v;
+    }
+}
+
+template <typename T>
+void ScalarForwardIntTyped(void *out, const void *in, float scalar, MluBinaryOp op, int64_t n, cnrtQueue_t queue) {
+    ScalarForwardIntKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<T *>(out), static_cast<const T *>(in),
+                                                                  static_cast<T>(scalar), op, n);
+}
+
 template <typename T> void UnaryForwardTyped(void *out, const void *in, MluUnaryOp op, int64_t n, cnrtQueue_t queue) {
     UnaryForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<T *>(out), static_cast<const T *>(in), op, n);
 }
@@ -534,28 +600,67 @@ void CompareScalarForwardTyped(void *out, const void *in, double scalar, int64_t
 
 namespace infini_train::kernels::mlu {
 
+// float32 的部分算子走 elementwise_vec.mlu 的向量路径（开关见 mlu_fast_path.h），其余走本文件的标量 kernel。
 void UnaryForwardLaunch(void *out, const void *in, MluUnaryOp op, MluScalarType type, int64_t num_elements,
                         cnrtQueue_t queue) {
+    if (FastPathEnabled() && UnaryForwardVecLaunch(out, in, op, type, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(UnaryForwardTyped, out, in, op, num_elements, queue)
 }
 
 void UnaryBackwardLaunch(void *grad_in, const void *grad_out, const void *aux, MluUnaryOp op, MluScalarType type,
                          int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && UnaryBackwardVecLaunchF32(grad_in, grad_out, aux, op, num_elements, queue)) {
+        return;
+    }
+    if ((type == MluScalarType::kBF16 || type == MluScalarType::kF16) && FastPathEnabled()
+        && UnaryBackwardVecLaunch16(grad_in, grad_out, aux, op, type, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(UnaryBackwardTyped, grad_in, grad_out, aux, op, num_elements, queue)
 }
 
 void PowForwardLaunch(void *out, const void *in, float exponent, bool scalar_is_base, MluScalarType type,
                       int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && PowForwardVecLaunchF32(out, in, exponent, scalar_is_base, num_elements, queue)) {
+        return;
+    }
+    if ((type == MluScalarType::kBF16 || type == MluScalarType::kF16) && FastPathEnabled()
+        && PowForwardVecLaunch16(out, in, exponent, scalar_is_base, type, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(PowForwardTyped, out, in, exponent, scalar_is_base, num_elements, queue)
 }
 
 void PowBackwardLaunch(void *grad_in, const void *grad_out, const void *in, float exponent, bool scalar_is_base,
                        MluScalarType type, int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && PowBackwardVecLaunchF32(grad_in, grad_out, in, exponent, scalar_is_base, num_elements, queue)) {
+        return;
+    }
+    if ((type == MluScalarType::kBF16 || type == MluScalarType::kF16) && FastPathEnabled()
+        && PowBackwardVecLaunch16(grad_in, grad_out, in, exponent, scalar_is_base, type, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(PowBackwardTyped, grad_in, grad_out, in, exponent, scalar_is_base, num_elements, queue)
 }
 
+// 全类型分发（原 FLOAT_SWITCH 无整型 case，kI64 等静默不发射——TP int64 掩码路径踩坑）：
+// 逻辑/比较 op 经 float 中转 eval 对 1/0 判定精确；整型算术在 |v|>2^24 有精度边界，
+// 框架现有整型用法（位置/掩码）不触及。BinaryBackward 维持 FLOAT（整型无梯度语义）。
 void BinaryForwardLaunch(void *out, const void *a, const void *b, MluBinaryOp op, MluScalarType type,
                          MluBroadcastMeta meta, int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && BinaryForwardVecLaunchF32(out, a, b, op, meta, num_elements, queue)) {
+        return;
+    }
+    if ((type == MluScalarType::kBF16 || type == MluScalarType::kF16) && FastPathEnabled()
+        && BinaryForwardVecLaunch16(out, a, b, op, meta, num_elements, type, queue)) {
+        return;
+    }
     if (type == MluScalarType::kF32 && num_elements >= kBinaryTile
         && (op == MluBinaryOp::kAdd || op == MluBinaryOp::kMul)) {
         bool dense = true;
@@ -567,12 +672,49 @@ void BinaryForwardLaunch(void *out, const void *a, const void *b, MluBinaryOp op
             return;
         }
     }
+    switch (type) {
+    case MluScalarType::kU8:
+        BinaryForwardTyped<uint8_t>(out, a, b, op, meta, num_elements, queue);
+        return;
+    case MluScalarType::kI8:
+        BinaryForwardTyped<int8_t>(out, a, b, op, meta, num_elements, queue);
+        return;
+    case MluScalarType::kU16:
+        BinaryForwardTyped<uint16_t>(out, a, b, op, meta, num_elements, queue);
+        return;
+    case MluScalarType::kI16:
+        BinaryForwardTyped<int16_t>(out, a, b, op, meta, num_elements, queue);
+        return;
+    case MluScalarType::kU32:
+        BinaryForwardTyped<uint32_t>(out, a, b, op, meta, num_elements, queue);
+        return;
+    case MluScalarType::kI32:
+        BinaryForwardTyped<int32_t>(out, a, b, op, meta, num_elements, queue);
+        return;
+    case MluScalarType::kU64:
+        BinaryForwardTyped<uint64_t>(out, a, b, op, meta, num_elements, queue);
+        return;
+    case MluScalarType::kI64:
+        BinaryForwardTyped<int64_t>(out, a, b, op, meta, num_elements, queue);
+        return;
+    default:
+        break;
+    }
     MLU_EW_FLOAT_SWITCH(BinaryForwardTyped, out, a, b, op, meta, num_elements, queue)
 }
 
 void BinaryBackwardLaunch(void *grad_a, void *grad_b, const void *grad_out, const void *a, const void *b,
                           MluBinaryOp op, MluScalarType type, MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b,
                           int64_t numel_out, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && BinaryBackwardVecLaunchF32(grad_a, grad_b, grad_out, a, b, op, meta, numel_a, numel_b, numel_out, queue)) {
+        return;
+    }
+    if ((type == MluScalarType::kBF16 || type == MluScalarType::kF16) && FastPathEnabled()
+        && BinaryBackwardVecLaunch16(grad_a, grad_b, grad_out, a, b, op, meta, numel_a, numel_b, numel_out, type,
+                                     queue)) {
+        return;
+    }
     if (type == MluScalarType::kF32 && numel_out >= kBinaryTile && numel_a == numel_out && numel_b == numel_out
         && (op == MluBinaryOp::kAdd || op == MluBinaryOp::kMul)) {
         bool dense = true;
@@ -604,11 +746,55 @@ void BinaryBackwardLaunch(void *grad_a, void *grad_b, const void *grad_out, cons
 
 void ScalarForwardLaunch(void *out, const void *in, float scalar, MluBinaryOp op, MluScalarType type,
                          int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && ScalarForwardVecLaunchF32(out, in, scalar, op, num_elements, queue)) {
+        return;
+    }
+    if ((type == MluScalarType::kBF16 || type == MluScalarType::kF16) && FastPathEnabled()
+        && ScalarForwardVecLaunch16(out, in, scalar, op, type, num_elements, queue)) {
+        return;
+    }
+    switch (type) {
+    case MluScalarType::kU8:
+        ScalarForwardIntTyped<uint8_t>(out, in, scalar, op, num_elements, queue);
+        return;
+    case MluScalarType::kI8:
+        ScalarForwardIntTyped<int8_t>(out, in, scalar, op, num_elements, queue);
+        return;
+    case MluScalarType::kU16:
+        ScalarForwardIntTyped<uint16_t>(out, in, scalar, op, num_elements, queue);
+        return;
+    case MluScalarType::kI16:
+        ScalarForwardIntTyped<int16_t>(out, in, scalar, op, num_elements, queue);
+        return;
+    case MluScalarType::kU32:
+        ScalarForwardIntTyped<uint32_t>(out, in, scalar, op, num_elements, queue);
+        return;
+    case MluScalarType::kI32:
+        ScalarForwardIntTyped<int32_t>(out, in, scalar, op, num_elements, queue);
+        return;
+    case MluScalarType::kU64:
+        ScalarForwardIntTyped<uint64_t>(out, in, scalar, op, num_elements, queue);
+        return;
+    case MluScalarType::kI64:
+        ScalarForwardIntTyped<int64_t>(out, in, scalar, op, num_elements, queue);
+        return;
+    default:
+        break;
+    }
     MLU_EW_FLOAT_SWITCH(ScalarForwardTyped, out, in, scalar, op, num_elements, queue)
 }
 
 void ScalarBackwardLaunch(void *grad_in, const void *grad_out, float scalar, MluBinaryOp op, MluScalarType type,
                           int64_t num_elements, cnrtQueue_t queue) {
+    if (type == MluScalarType::kF32 && FastPathEnabled()
+        && ScalarBackwardVecLaunchF32(grad_in, grad_out, scalar, op, num_elements, queue)) {
+        return;
+    }
+    if ((type == MluScalarType::kBF16 || type == MluScalarType::kF16) && FastPathEnabled()
+        && ScalarBackwardVecLaunch16(grad_in, grad_out, scalar, op, type, num_elements, queue)) {
+        return;
+    }
     MLU_EW_FLOAT_SWITCH(ScalarBackwardTyped, grad_in, grad_out, scalar, op, num_elements, queue)
 }
 
@@ -665,4 +851,74 @@ void SwiGLULaunch(const void *x, const void *grad, void *out, int64_t n, int64_t
         return;
     }
 }
+
+// ----------------------------- GeScalar -----------------------------
+// >= 标量比较：模板同 EqualsScalar，但输出保持输入 dtype（1/0 值），
+// 语义对齐上游 CUDA elementwise.cu 的 GeScalarForward（decltype(x){1} : decltype(x){0}），非 bool。
+template <typename T> __mlu_global__ void GeScalarForwardKernel(T *out, const T *in, T scalar, int64_t n) {
+    for (int64_t i = taskId; i < n; i += taskDim) { out[i] = in[i] >= scalar ? static_cast<T>(1) : static_cast<T>(0); }
+}
+
+template <typename T>
+void GeScalarForwardTyped(void *out, const void *in, double scalar, int64_t n, cnrtQueue_t queue) {
+    // host 侧直接从 double 转换，整型比较不经 float 避免大数精度损失（同 EqualsScalar）
+    GeScalarForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<T *>(out), static_cast<const T *>(in),
+                                                                 ScalarFromDouble<T>(scalar), n);
+}
+
+void GeScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue) {
+    MLU_EW_NUMERIC_SWITCH(GeScalarForwardTyped, out, in, scalar, num_elements, queue)
+}
+
+// ----------------------------- LtScalar -----------------------------
+// < 标量比较：与 GeScalar 同构（输出保持输入 dtype 的 1/0，对齐上游 CUDA LtScalarForward）。
+template <typename T> __mlu_global__ void LtScalarForwardKernel(T *out, const T *in, T scalar, int64_t n) {
+    for (int64_t i = taskId; i < n; i += taskDim) { out[i] = in[i] < scalar ? static_cast<T>(1) : static_cast<T>(0); }
+}
+
+template <typename T>
+void LtScalarForwardTyped(void *out, const void *in, double scalar, int64_t n, cnrtQueue_t queue) {
+    LtScalarForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<T *>(out), static_cast<const T *>(in),
+                                                                 ScalarFromDouble<T>(scalar), n);
+}
+
+void LtScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue) {
+    MLU_EW_NUMERIC_SWITCH(LtScalarForwardTyped, out, in, scalar, num_elements, queue)
+}
+
+// ----------------------------- GtScalar / LeScalar -----------------------------
+// > / <= 标量比较：与 GeScalar/LtScalar 同构（输出保持输入 dtype 的 1/0，
+// 对齐上游 CUDA GtScalarForward/LeScalarForward）。
+template <typename T> __mlu_global__ void GtScalarForwardKernel(T *out, const T *in, T scalar, int64_t n) {
+    for (int64_t i = taskId; i < n; i += taskDim) { out[i] = in[i] > scalar ? static_cast<T>(1) : static_cast<T>(0); }
+}
+
+template <typename T> __mlu_global__ void LeScalarForwardKernel(T *out, const T *in, T scalar, int64_t n) {
+    for (int64_t i = taskId; i < n; i += taskDim) { out[i] = in[i] <= scalar ? static_cast<T>(1) : static_cast<T>(0); }
+}
+
+template <typename T>
+void GtScalarForwardTyped(void *out, const void *in, double scalar, int64_t n, cnrtQueue_t queue) {
+    GtScalarForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<T *>(out), static_cast<const T *>(in),
+                                                                 ScalarFromDouble<T>(scalar), n);
+}
+
+template <typename T>
+void LeScalarForwardTyped(void *out, const void *in, double scalar, int64_t n, cnrtQueue_t queue) {
+    LeScalarForwardKernel<T><<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<T *>(out), static_cast<const T *>(in),
+                                                                 ScalarFromDouble<T>(scalar), n);
+}
+
+void GtScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue) {
+    MLU_EW_NUMERIC_SWITCH(GtScalarForwardTyped, out, in, scalar, num_elements, queue)
+}
+
+void LeScalarForwardLaunch(void *out, const void *in, double scalar, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue) {
+    MLU_EW_NUMERIC_SWITCH(LeScalarForwardTyped, out, in, scalar, num_elements, queue)
+}
+
 } // namespace infini_train::kernels::mlu

@@ -42,50 +42,6 @@ void GroupLaunch(const void *input, void *output, int64_t n, int64_t group, int6
 }
 namespace {
 template <typename T>
-__mlu_global__ void ExtremaKernel(const T *x, const T *grad, const T *reduced, T *out, int64_t n, int64_t group,
-                                  int64_t inner, bool maximum) {
-    for (int64_t i = taskId; i < n; i += taskDim) {
-        if (grad) {
-            const auto idx = (i / inner / group) * inner + i % inner;
-            out[i] = x[i] == reduced[idx] ? grad[idx] : static_cast<T>(0.0f);
-        } else {
-            const auto base = (i / inner) * group * inner + i % inner;
-            float acc = static_cast<float>(x[base]);
-            for (int64_t j = 1; j < group; ++j) {
-                float v = static_cast<float>(x[base + j * inner]);
-                if (v != v || (maximum ? v > acc : v < acc)) {
-                    acc = v;
-                }
-            }
-            out[i] = static_cast<T>(acc);
-        }
-    }
-}
-} // namespace
-void ExtremaLaunch(const void *x, const void *grad, const void *reduced, void *out, int64_t n, int64_t group,
-                   int64_t inner, bool maximum, MluScalarType type, cnrtQueue_t queue) {
-    const cnrtDim3_t grid = {4, 4, 1};
-    if (type == MluScalarType::kF32) {
-        ExtremaKernel<float><<<grid, cnrtFuncTypeBlock, queue>>>(
-            static_cast<const float *>(x), static_cast<const float *>(grad), static_cast<const float *>(reduced),
-            static_cast<float *>(out), n, group, inner, maximum);
-        return;
-    }
-    if (type == MluScalarType::kBF16) {
-        ExtremaKernel<bfloat16_t><<<grid, cnrtFuncTypeBlock, queue>>>(
-            static_cast<const bfloat16_t *>(x), static_cast<const bfloat16_t *>(grad),
-            static_cast<const bfloat16_t *>(reduced), static_cast<bfloat16_t *>(out), n, group, inner, maximum);
-        return;
-    }
-    if (type == MluScalarType::kF16) {
-        ExtremaKernel<half><<<grid, cnrtFuncTypeBlock, queue>>>(
-            static_cast<const half *>(x), static_cast<const half *>(grad), static_cast<const half *>(reduced),
-            static_cast<half *>(out), n, group, inner, maximum);
-        return;
-    }
-}
-namespace {
-template <typename T>
 __mlu_global__ void TopKKernel(const T *x, T *v, int64_t *ids, int64_t rows, int64_t w, int64_t k, int64_t inner,
                                bool largest) {
     for (int64_t row = taskId; row < rows; row += taskDim) {

@@ -1,0 +1,738 @@
+// elementwise_vec.mlu 的独立回归：直接包含两个生产文件，在同一份设备数据上与 elementwise.mlu 的标量 kernel
+// 逐位对比（check），并按官方 batch 的规模计时（bench）。测的就是同一份 kernel。
+//
+// 编译并运行（容器内；选一张空闲卡）：
+//   cncc -std=c++17 -o /tmp/elementwise_vec_test backends/mlu/tests/elementwise_vec_test.mlu \
+//       -Ibackends/mlu/src/kernels -Ibackends/mlu/src -I"$NEUWARE_HOME/include" -L"$NEUWARE_HOME/lib64" \
+//       -lcnrt -lstdc++ -lm -lpthread
+//   MLU_VISIBLE_DEVICES=<card> /tmp/elementwise_vec_test [check|bench|all]
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "elementwise.mlu"
+#include "elementwise_vec.mlu"
+
+#define CK(x)                                                                                                          \
+    do {                                                                                                               \
+        cnrtRet_t _r = (x);                                                                                            \
+        if (_r != cnrtSuccess) {                                                                                       \
+            printf("CNRT error %d at %s:%d: %s\n", (int)_r, __FILE__, __LINE__, #x);                                   \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+
+using infini_train::kernels::mlu::MluBinaryOp;
+using infini_train::kernels::mlu::MluBroadcastMeta;
+using infini_train::kernels::mlu::MluUnaryOp;
+
+static cnrtQueue_t g_queue;
+
+template <typename T> static T *DevAlloc(int64_t bytes) {
+    void *p = nullptr;
+    CK(cnrtMalloc(&p, bytes));
+    return static_cast<T *>(p);
+}
+
+static std::vector<int64_t> Strides(const std::vector<int64_t> &dims) {
+    std::vector<int64_t> s(dims.size(), 1);
+    for (int d = static_cast<int>(dims.size()) - 2; d >= 0; --d) { s[d] = s[d + 1] * dims[d + 1]; }
+    return s;
+}
+
+// 与 elementwise.cc 的 MakeBroadcastMeta 相同：a/b 的 shape 右对齐到 out 的 ndim，strides 为连续布局
+static MluBroadcastMeta MakeMeta(const std::vector<int64_t> &a, const std::vector<int64_t> &b) {
+    MluBroadcastMeta m{};
+    const int nd = static_cast<int>(a.size());
+    m.ndim = nd;
+    std::vector<int64_t> bs(nd, 1);
+    std::copy_backward(b.begin(), b.end(), bs.end());
+    const auto as = Strides(a), bst = Strides(bs), os = Strides(a);
+    for (int d = 0; d < nd; ++d) {
+        m.a_strides[d] = as[d];
+        m.b_strides[d] = bst[d];
+        m.out_strides[d] = os[d];
+        m.a_shape[d] = a[d];
+        m.b_shape[d] = bs[d];
+    }
+    return m;
+}
+
+// 同号同值的位模式距离（ulp）。±0 视为相同。
+static int64_t BitKey(float f) {
+    uint32_t b = 0;
+    memcpy(&b, &f, 4);
+    return (b & 0x80000000u) ? -static_cast<int64_t>(b & 0x7fffffffu) : static_cast<int64_t>(b & 0x7fffffffu);
+}
+
+// class_mismatches：NaN / ±0 / ±inf 这些"类别"上的不一致，必须为 0（两边都是 NaN 视为相同）。
+// mismatches / max_ulp：其余有限非零值上的位差；denorm_mismatches 单独统计非规格化结果上的位差。
+struct Diff {
+    int64_t mismatches = 0;
+    int64_t class_mismatches = 0;
+    int64_t denorm_mismatches = 0;
+    int64_t max_ulp = 0;
+    double max_rel = 0;
+};
+
+static Diff Compare(const std::vector<float> &got, const std::vector<float> &ref) {
+    Diff d;
+    double scale = 1.0;
+    for (float r : ref) {
+        if (std::isfinite(r)) {
+            scale = std::max(scale, std::fabs(static_cast<double>(r)));
+        }
+    }
+    for (size_t i = 0; i < got.size(); ++i) {
+        const float g = got[i], r = ref[i];
+        uint32_t bg = 0, br = 0;
+        memcpy(&bg, &g, 4);
+        memcpy(&br, &r, 4);
+        if (bg == br) {
+            continue;
+        }
+        if (g != g && r != r) {
+            continue;
+        }
+        const bool special = (r != r) || r == 0.0f || !std::isfinite(r);
+        if (special) {
+            ++d.class_mismatches;
+            continue;
+        }
+        ++d.mismatches;
+        if (std::fabs(r) < 1.1754944e-38f) {
+            ++d.denorm_mismatches;
+        }
+        d.max_ulp = std::max(d.max_ulp, std::abs(BitKey(g) - BitKey(r)));
+        d.max_rel = std::max(d.max_rel, std::fabs(static_cast<double>(g) - r) / scale);
+    }
+    return d;
+}
+
+// 逐位一致的元素个数（类别错误也算不一致）
+static int64_t DiffCount(const std::vector<float> &got, const std::vector<float> &ref) {
+    const Diff d = Compare(got, ref);
+    return d.mismatches + d.class_mismatches;
+}
+
+static const float kSpecials[]
+    = {0.0f, -0.0f, 1.0f, -1.0f, 1e-30f, -1e-30f, 1e30f, -1e30f, 1e-40f, 3.4028235e38f, 1.1754944e-38f, 0.5f, -2.5f};
+static const int kNumSpecials = static_cast<int>(sizeof(kSpecials) / sizeof(kSpecials[0]));
+
+static void Fill(std::vector<float> &v, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+    for (size_t i = 0; i < v.size(); ++i) { v[i] = (i % 997 == 0) ? kSpecials[(i / 997) % kNumSpecials] : dist(rng); }
+}
+
+// 反向类测试用的输入：|值| 在 [0.25, 12.5] 的正负数，前 64 个混入有限、规格化的特例（含 ±0，不含 NaN / inf /
+// 非规格化数：向量单元与标量单元对非规格化数的处理不同，训练数据里也不会出现）
+static const float kNormalSpecials[]
+    = {0.0f, -0.0f, 1.0f, -1.0f, 1e-30f, -1e-30f, 1e30f, -1e30f, 3.4028235e38f, 1.1754944e-38f, 0.5f, -2.5f, 3.0f};
+static const int kNumNormalSpecials = static_cast<int>(sizeof(kNormalSpecials) / sizeof(kNormalSpecials[0]));
+
+static void FillOps(std::vector<float> &v, unsigned seed) {
+    std::mt19937 rng(seed);
+    for (size_t i = 0; i < v.size(); ++i) {
+        const float f = 0.25f + static_cast<float>(rng() % 1200) / 100.0f;
+        v[i] = (i % 2) ? f : -f;
+    }
+    for (size_t i = 0; i < v.size() && i < 64; ++i) { v[i] = kNormalSpecials[i % kNumNormalSpecials]; }
+}
+
+static int64_t Numel(const std::vector<int64_t> &dims) {
+    int64_t n = 1;
+    for (int64_t d : dims) { n *= d; }
+    return n;
+}
+
+static const char *OpName(MluBinaryOp op) {
+    switch (op) {
+    case MluBinaryOp::kAdd:
+        return "add";
+    case MluBinaryOp::kSub:
+        return "sub";
+    case MluBinaryOp::kMul:
+        return "mul";
+    case MluBinaryOp::kDiv:
+        return "div";
+    default:
+        return "?";
+    }
+}
+
+struct Timing {
+    float scalar_us = 0;
+    float vec_us = 0;
+};
+
+// 一次二元前向：标量 kernel 写 ref，向量 kernel 写 out
+static Diff RunBinary(const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims, MluBinaryOp op,
+                      unsigned seed, Timing *tm, std::string *plan, bool run_scalar = true) {
+    int64_t n = 1, nb = 1;
+    for (int64_t d : a_dims) { n *= d; }
+    for (int64_t d : b_dims) { nb *= d; }
+    const MluBroadcastMeta meta = MakeMeta(a_dims, b_dims);
+    std::vector<float> ha(n), hb(nb), got(n), ref(n);
+    Fill(ha, seed);
+    Fill(hb, seed * 7u + 3u);
+
+    float *da = DevAlloc<float>(n * sizeof(float)), *db = DevAlloc<float>(nb * sizeof(float));
+    float *dout = DevAlloc<float>(n * sizeof(float)), *dref = DevAlloc<float>(n * sizeof(float));
+    CK(cnrtMemcpy(da, ha.data(), n * sizeof(float), cnrtMemcpyHostToDev));
+    CK(cnrtMemcpy(db, hb.data(), nb * sizeof(float), cnrtMemcpyHostToDev));
+
+    cnrtNotifier_t n0, n1, n2;
+    CK(cnrtNotifierCreate(&n0));
+    CK(cnrtNotifierCreate(&n1));
+    CK(cnrtNotifierCreate(&n2));
+    CK(cnrtPlaceNotifier(n0, g_queue));
+    if (run_scalar) {
+        // 标量 kernel 约 5.5 µs/元素，官方规模下会超过看门狗，只在自测的小规模上跑
+        BinaryForwardKernel<float><<<kDim, cnrtFuncTypeBlock, g_queue>>>(dref, da, db, op, meta, n);
+    }
+    CK(cnrtPlaceNotifier(n1, g_queue));
+    const bool handled = infini_train::kernels::mlu::BinaryForwardVecLaunchF32(dout, da, db, op, meta, n, g_queue);
+    CK(cnrtPlaceNotifier(n2, g_queue));
+    const cnrtRet_t sync = cnrtQueueSync(g_queue);
+    if (sync != cnrtSuccess) {
+        printf("VEC KERNEL FAILED: cnrtQueueSync %d\n", (int)sync);
+        cnrtGetLastError();
+    }
+    CK(cnrtMemcpy(ref.data(), dref, n * sizeof(float), cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(got.data(), dout, n * sizeof(float), cnrtMemcpyDevToHost));
+
+    int64_t inner = 0;
+    int outer = 0;
+    bool scalar_b = false;
+    EvBinaryPlan(op, meta, n, &inner, &outer, &scalar_b);
+    char buf[96];
+    snprintf(buf, sizeof(buf), "handled=%d inner=%lld outer_dims=%d b=%s", handled ? 1 : 0, (long long)inner, outer,
+             scalar_b ? "scalar" : "vector");
+    *plan = buf;
+
+    cnrtNotifierDestroy(n0);
+    cnrtNotifierDestroy(n1);
+    cnrtNotifierDestroy(n2);
+    CK(cnrtFree(da));
+    CK(cnrtFree(db));
+    CK(cnrtFree(dout));
+    CK(cnrtFree(dref));
+
+    tm->scalar_us = 0;
+    tm->vec_us = 0;
+    CK(cnrtNotifierDuration(n0, n1, &tm->scalar_us));
+    CK(cnrtNotifierDuration(n1, n2, &tm->vec_us));
+    if (!handled) {
+        std::fill(got.begin(), got.end(), std::nanf(""));
+    }
+    return Compare(got, ref);
+}
+
+static int CheckBinary() {
+    struct Shape {
+        const char *name;
+        std::vector<int64_t> a, b;
+    };
+    const std::vector<Shape> shapes = {
+        {"same 37x129", {37, 129}, {37, 129}},
+        {"same 4097", {4097}, {4097}},
+        {"same 3x5x7x11", {3, 5, 7, 11}, {3, 5, 7, 11}},
+        {"row-bcast 5x300", {5, 300}, {5, 1}},
+        {"row-bcast 3x20000", {3, 20000}, {3, 1}},
+        {"row-bcast 1000x77", {1000, 77}, {1000, 1}},
+        {"scalar b [1]", {13, 41}, {1}},
+        {"b [C]", {9, 333}, {333}},
+        {"b [1,C] 3D", {4, 17, 1000}, {1, 1000}},
+        {"b [B,1,C]", {2, 3, 65}, {2, 1, 65}},
+        {"b [B,1,S,1]", {2, 3, 64, 64}, {2, 1, 64, 1}},
+        {"a [R,1,C] b [R,1,1]", {6, 1, 100}, {6, 1, 1}},
+        {"a [R,1] b [R,1]", {50, 1}, {50, 1}},
+        {"same 1000003", {1000003}, {1000003}},
+    };
+    const MluBinaryOp ops[] = {MluBinaryOp::kAdd, MluBinaryOp::kSub, MluBinaryOp::kMul, MluBinaryOp::kDiv};
+    int failures = 0;
+    unsigned idx = 0;
+    for (const auto &s : shapes) {
+        int64_t n = 1;
+        for (int64_t d : s.a) { n *= d; }
+        for (MluBinaryOp op : ops) {
+            Timing tm;
+            std::string plan;
+            const Diff d = RunBinary(s.a, s.b, op, 12345u + 13u * idx++, &tm, &plan);
+            const bool ok = d.mismatches == 0 && d.class_mismatches == 0 && plan.compare(0, 9, "handled=1") == 0;
+            if (!ok) {
+                ++failures;
+            }
+            if (!ok || n >= 1000000 || n < 1000) {
+                printf(
+                    "[%s] %-22s %-3s n=%8lld | bit diffs=%lld class diffs=%lld | scalar %9.0f us  vec %8.0f us | %s\n",
+                    ok ? " PASS " : " FAIL ", s.name, OpName(op), (long long)n, d.mismatches, d.class_mismatches,
+                    tm.scalar_us, tm.vec_us, plan.c_str());
+            }
+        }
+    }
+    printf("binary forward check: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    return failures;
+}
+
+// mode: 0 = CE 型 [-30,0]；1 = 全快速范围 [-104,88]；2 = 混入 -inf/NaN/溢出；3 = 逐点特例
+static Diff RunExp(int64_t n, int mode, Timing *tm, bool run_scalar = true) {
+    std::vector<float> hx(n), got(n), ref(n);
+    std::mt19937 rng(777u + static_cast<unsigned>(mode));
+    std::uniform_real_distribution<float> ce(-30.0f, 0.0f), wide(-104.0f, 88.0f);
+    const float points[] = {88.72f,
+                            88.73f,
+                            89.0f,
+                            100.0f,
+                            1e30f,
+                            __builtin_inff(),
+                            -__builtin_inff(),
+                            -105.0f,
+                            -200.0f,
+                            std::nanf(""),
+                            -104.0f,
+                            -103.9f,
+                            -100.0f,
+                            -90.0f,
+                            -87.5f,
+                            -87.0f,
+                            44.0f,
+                            45.0f,
+                            0.0f,
+                            -0.0f};
+    for (int64_t i = 0; i < n; ++i) {
+        float v = 0;
+        if (mode == 0) {
+            v = ce(rng);
+        } else if (mode == 1) {
+            v = wide(rng);
+        } else if (mode == 2) {
+            v = ce(rng);
+            if (i % 97 == 0) {
+                v = -__builtin_inff();
+            } else if (i % 89 == 0) {
+                v = 200.0f;
+            } else if (i % 83 == 0) {
+                v = -200.0f;
+            } else if (i % 79 == 0) {
+                v = -100.0f;
+            } else if (i % 71 == 0) {
+                v = std::nanf("");
+            } else if (i % 67 == 0) {
+                v = 45.0f;
+            } else if (i % 61 == 0) {
+                v = -88.0f;
+            }
+        } else {
+            v = points[i % (sizeof(points) / sizeof(points[0]))];
+        }
+        hx[i] = v;
+    }
+    float *dx = DevAlloc<float>(n * sizeof(float)), *dout = DevAlloc<float>(n * sizeof(float));
+    float *dref = DevAlloc<float>(n * sizeof(float));
+    CK(cnrtMemcpy(dx, hx.data(), n * sizeof(float), cnrtMemcpyHostToDev));
+    cnrtNotifier_t n0, n1, n2;
+    CK(cnrtNotifierCreate(&n0));
+    CK(cnrtNotifierCreate(&n1));
+    CK(cnrtNotifierCreate(&n2));
+    CK(cnrtPlaceNotifier(n0, g_queue));
+    if (run_scalar) {
+        UnaryForwardKernel<float><<<kDim, cnrtFuncTypeBlock, g_queue>>>(dref, dx, MluUnaryOp::kExp, n);
+    }
+    CK(cnrtPlaceNotifier(n1, g_queue));
+    infini_train::kernels::mlu::ExpForwardVecLaunchF32(dout, dx, MluUnaryOp::kExp, n, g_queue);
+    CK(cnrtPlaceNotifier(n2, g_queue));
+    const cnrtRet_t sync = cnrtQueueSync(g_queue);
+    if (sync != cnrtSuccess) {
+        printf("VEC KERNEL FAILED: cnrtQueueSync %d\n", (int)sync);
+        cnrtGetLastError();
+    }
+    CK(cnrtMemcpy(ref.data(), dref, n * sizeof(float), cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(got.data(), dout, n * sizeof(float), cnrtMemcpyDevToHost));
+    cnrtNotifierDestroy(n0);
+    cnrtNotifierDestroy(n1);
+    cnrtNotifierDestroy(n2);
+    CK(cnrtFree(dx));
+    CK(cnrtFree(dout));
+    CK(cnrtFree(dref));
+    tm->scalar_us = 0;
+    tm->vec_us = 0;
+    CK(cnrtNotifierDuration(n0, n1, &tm->scalar_us));
+    CK(cnrtNotifierDuration(n1, n2, &tm->vec_us));
+    return Compare(got, ref);
+}
+
+static int CheckExp() {
+    struct Case {
+        const char *name;
+        int64_t n;
+        int mode;
+    };
+    const std::vector<Case> cases = {{"CE-like [-30,0]", 100000, 0},
+                                     {"full range [-104,88]", 200003, 1},
+                                     {"specials mixed", 1000, 2},
+                                     {"point specials", 64, 3},
+                                     {"n=64", 64, 0},
+                                     {"n=1", 1, 0},
+                                     {"n=16385 (chunk tail)", 16385, 1}};
+    int failures = 0;
+    for (const auto &c : cases) {
+        Timing tm;
+        Diff d = RunExp(c.n, c.mode, &tm);
+        // 类别（NaN / 0 / inf）必须一致；其余允许多项式带来的 1~2 ulp，最大相对偏差超过 1e-6 才算失败
+        const bool ok = d.class_mismatches == 0 && d.max_rel < 1e-6;
+        if (!ok) {
+            ++failures;
+        }
+        printf("[%s] exp %-22s n=%7lld | bit diffs=%lld (%.2f%%, max %lld ulp, max_rel %.2e) denorm diffs=%lld class "
+               "diffs=%lld | scalar %9.0f us  vec %8.0f us\n",
+               ok ? " PASS " : " FAIL ", c.name, (long long)c.n, d.mismatches, 100.0 * d.mismatches / (double)c.n,
+               d.max_ulp, d.max_rel, d.denorm_mismatches, d.class_mismatches, tm.scalar_us, tm.vec_us);
+    }
+    printf("exp forward check: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    return failures;
+}
+
+// ----------------------------- 其余 float32 精确算子 -----------------------------
+
+// 一对设备缓冲 + 拷回
+struct DevBuf {
+    float *d = nullptr;
+    std::vector<float> h;
+    explicit DevBuf(int64_t n) : d(DevAlloc<float>(n * sizeof(float))), h(n) {}
+    ~DevBuf() { cnrtFree(d); }
+    void up() { CK(cnrtMemcpy(d, h.data(), h.size() * sizeof(float), cnrtMemcpyHostToDev)); }
+    void down() { CK(cnrtMemcpy(h.data(), d, h.size() * sizeof(float), cnrtMemcpyDevToHost)); }
+    void zero() { CK(cnrtMemset(d, 0, h.size() * sizeof(float))); }
+};
+
+static int CheckOthers() {
+    int failures = 0;
+    const int64_t sizes[] = {1, 63, 64, 65, 4097, 100003};
+    const MluBinaryOp arith[] = {MluBinaryOp::kAdd, MluBinaryOp::kSub, MluBinaryOp::kMul, MluBinaryOp::kDiv};
+    const int64_t kReport = 4097;
+
+    // 标量 Add / Mul 前反向
+    for (int64_t n : sizes) {
+        DevBuf x(n), g(n), of(n), ob(n), rf(n), rb(n);
+        FillOps(x.h, 11u + (unsigned)n);
+        FillOps(g.h, 23u + (unsigned)n);
+        x.up();
+        g.up();
+        for (MluBinaryOp op : {MluBinaryOp::kAdd, MluBinaryOp::kMul}) {
+            for (float sc : {0.5f, -2.0f, 1e-4f, 0.0f}) {
+                ScalarForwardKernel<float><<<kDim, cnrtFuncTypeBlock, g_queue>>>(rf.d, x.d, sc, op, n);
+                ScalarBackwardKernel<float><<<kDim, cnrtFuncTypeBlock, g_queue>>>(rb.d, g.d, sc, op, n);
+                const bool hf = infini_train::kernels::mlu::ScalarForwardVecLaunchF32(of.d, x.d, sc, op, n, g_queue);
+                const bool hb = infini_train::kernels::mlu::ScalarBackwardVecLaunchF32(ob.d, g.d, sc, op, n, g_queue);
+                CK(cnrtQueueSync(g_queue));
+                rf.down();
+                rb.down();
+                of.down();
+                ob.down();
+                const int64_t bad = DiffCount(of.h, rf.h) + DiffCount(ob.h, rb.h);
+                const bool ok = hf && hb && bad == 0;
+                failures += ok ? 0 : 1;
+                if (!ok || n == kReport) {
+                    printf("[%s] scalar %-3s n=%6lld s=%-8g | handled=%d/%d diffs(fwd+bwd)=%lld\n",
+                           ok ? " PASS " : " FAIL ", OpName(op), (long long)n, sc, hf, hb, bad);
+                }
+            }
+        }
+    }
+    // Sub / Div 标量不走向量路径
+    {
+        DevBuf x(64), o(64);
+        const bool hs
+            = infini_train::kernels::mlu::ScalarForwardVecLaunchF32(o.d, x.d, 1.0f, MluBinaryOp::kSub, 64, g_queue);
+        const bool hd
+            = infini_train::kernels::mlu::ScalarBackwardVecLaunchF32(o.d, x.d, 1.0f, MluBinaryOp::kDiv, 64, g_queue);
+        const bool ok = !hs && !hd;
+        failures += ok ? 0 : 1;
+        printf("[%s] scalar sub/div fall back | handled=%d/%d (expected 0/0)\n", ok ? " PASS " : " FAIL ", hs, hd);
+    }
+
+    // 无广播二元反向（Add / Sub 时 a、b 传 g 占位，与生产调用方一致）
+    for (int64_t n : sizes) {
+        DevBuf g(n), a(n), b(n), ga(n), gb(n), ra(n), rb(n);
+        FillOps(g.h, 31u + (unsigned)n);
+        FillOps(a.h, 37u + (unsigned)n);
+        FillOps(b.h, 41u + (unsigned)n);
+        g.up();
+        a.up();
+        b.up();
+        const MluBroadcastMeta meta = MakeMeta({n}, {n});
+        for (MluBinaryOp op : arith) {
+            const bool same = op == MluBinaryOp::kAdd || op == MluBinaryOp::kSub;
+            const float *da = same ? g.d : a.d;
+            const float *db = same ? g.d : b.d;
+            BinaryBackwardNoBroadcastKernel<float>
+                <<<kDim, cnrtFuncTypeBlock, g_queue>>>(ra.d, rb.d, g.d, da, db, op, n);
+            const bool handled = infini_train::kernels::mlu::BinaryBackwardVecLaunchF32(ga.d, gb.d, g.d, da, db, op,
+                                                                                        meta, n, n, n, g_queue);
+            CK(cnrtQueueSync(g_queue));
+            ra.down();
+            rb.down();
+            ga.down();
+            gb.down();
+            const int64_t bad = DiffCount(ga.h, ra.h) + DiffCount(gb.h, rb.h);
+            const bool ok = handled && bad == 0;
+            failures += ok ? 0 : 1;
+            if (!ok || n == kReport) {
+                printf("[%s] bwd    %-3s n=%6lld | handled=%d diffs(grad_a+grad_b)=%lld\n", ok ? " PASS " : " FAIL ",
+                       OpName(op), (long long)n, handled, bad);
+            }
+        }
+    }
+    // b 广播的反向（bias 的情形）：b = [.., n]。向量路径对 grad_b 保持标量版的逐行顺序加法，必须逐位一致
+    {
+        struct BCase {
+            const char *name;
+            std::vector<int64_t> out_dims, b_dims;
+            bool fallback; // 沿最后一维广播（b = [.., 1]）不在向量路径内
+        };
+        const std::vector<BCase> bcs = {
+            {"bias 5x300", {5, 300}, {300}, false},
+            {"bias 37x129", {37, 129}, {129}, false},
+            {"bias 64x77", {64, 77}, {77}, false},
+            {"bias 3x30000 (row chunked)", {3, 30000}, {30000}, false},
+            {"4D out, b=[2,1,1,65]", {2, 3, 5, 65}, {2, 1, 1, 65}, false},
+            {"4D out, b=[1,3,1,65]", {2, 3, 5, 65}, {1, 3, 1, 65}, false},
+            {"4D out, b=[2,3,1,65]", {2, 3, 5, 65}, {2, 3, 1, 65}, false},
+            {"3D out, b=[4,1]", {3, 7, 4}, {4, 1}, true},
+        };
+        for (const auto &c : bcs) {
+            const int64_t n = Numel(c.out_dims), nb = Numel(c.b_dims);
+            DevBuf g(n), a(n), b(nb), ga(n), gb(nb), ra(n), rb(nb);
+            FillOps(g.h, 71u + (unsigned)n);
+            FillOps(a.h, 73u + (unsigned)n);
+            FillOps(b.h, 79u + (unsigned)nb);
+            g.up();
+            a.up();
+            b.up();
+            const MluBroadcastMeta meta = MakeMeta(c.out_dims, c.b_dims);
+            for (MluBinaryOp op : arith) {
+                const bool same = op == MluBinaryOp::kAdd || op == MluBinaryOp::kSub;
+                const float *da = same ? g.d : a.d;
+                const float *db = same ? g.d : b.d;
+                // 生产环境的标量分发：同形状走 NoBroadcast，否则两次 Reduce
+                if (c.fallback) {
+                    BinaryBackwardReduceKernel<float, true>
+                        <<<kDim, cnrtFuncTypeBlock, g_queue>>>(ra.d, g.d, da, db, op, meta, n, n);
+                    BinaryBackwardReduceKernel<float, false>
+                        <<<kDim, cnrtFuncTypeBlock, g_queue>>>(rb.d, g.d, da, db, op, meta, nb, n);
+                } else {
+                    BinaryBackwardTyped<float>(ra.d, rb.d, g.d, da, db, op, meta, n, nb, n, g_queue);
+                }
+                const bool handled = infini_train::kernels::mlu::BinaryBackwardVecLaunchF32(ga.d, gb.d, g.d, da, db, op,
+                                                                                            meta, n, nb, n, g_queue);
+                CK(cnrtQueueSync(g_queue));
+                ra.down();
+                rb.down();
+                ga.down();
+                gb.down();
+                // 回落到标量 kernel 时向量路径不发射（grad 未写入），只看 handled 标志
+                const int64_t bad = c.fallback ? 0 : DiffCount(ga.h, ra.h) + DiffCount(gb.h, rb.h);
+                const bool ok = handled == !c.fallback && bad == 0;
+                failures += ok ? 0 : 1;
+                if (!ok || strcmp(c.name, "bias 37x129") == 0) {
+                    printf(
+                        "[%s] bwd-bcast %-30s %-3s n=%6lld | handled=%d (expected %d) diffs(grad_a=%lld grad_b=%lld)\n",
+                        ok ? " PASS " : " FAIL ", c.name, OpName(op), (long long)n, handled ? 1 : 0, c.fallback ? 0 : 1,
+                        c.fallback ? 0 : DiffCount(ga.h, ra.h), c.fallback ? 0 : DiffCount(gb.h, rb.h));
+                    if (!ok && !c.fallback) {
+                        int shown = 0;
+                        for (int64_t e = 0; e < n && shown < 4; ++e) {
+                            if (memcmp(&ga.h[e], &ra.h[e], 4) != 0) {
+                                printf("        grad_a[%lld]: got %.9g ref %.9g\n", (long long)e, ga.h[e], ra.h[e]);
+                                ++shown;
+                            }
+                        }
+                        for (int64_t e = 0; e < nb && shown < 8; ++e) {
+                            if (memcmp(&gb.h[e], &rb.h[e], 4) != 0) {
+                                uint32_t bg = 0, br = 0;
+                                memcpy(&bg, &gb.h[e], 4);
+                                memcpy(&br, &rb.h[e], 4);
+                                printf("        grad_b[%lld]: got %.9g (%08x) ref %.9g (%08x)  col terms:",
+                                       (long long)e, gb.h[e], bg, rb.h[e], br);
+                                for (int64_t r = 0; r < (long long)c.out_dims[0]; ++r) {
+                                    const float gv = g.h[r * c.out_dims.back() + e];
+                                    const float av = same ? 0.0f : a.h[r * c.out_dims.back() + e];
+                                    const float bv = same ? 0.0f : b.h[e];
+                                    const float t = op == MluBinaryOp::kAdd ? gv
+                                                  : op == MluBinaryOp::kSub ? -gv
+                                                  : op == MluBinaryOp::kMul ? gv * av
+                                                                            : -gv * av / (bv * bv);
+                                    printf(" %.9g", t);
+                                }
+                                printf("\n");
+                                ++shown;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 带广播的反向不走向量路径
+    {
+        const MluBroadcastMeta meta = MakeMeta({8, 64}, {8, 1});
+        DevBuf d(8 * 64);
+        const bool handled = infini_train::kernels::mlu::BinaryBackwardVecLaunchF32(
+            d.d, d.d, d.d, d.d, d.d, MluBinaryOp::kSub, meta, 8 * 64, 8, 8 * 64, g_queue);
+        const bool ok = !handled;
+        failures += ok ? 0 : 1;
+        printf("[%s] bwd    broadcast along last dim falls back | handled=%d (expected 0)\n", ok ? " PASS " : " FAIL ",
+               handled);
+    }
+
+    // 一元反向：Neg / Tanh / Reciprocal 逐位一致；Exp 允许 1~2 ulp；其余算子不走向量路径
+    {
+        const int64_t n = 100003;
+        struct U {
+            const char *name;
+            MluUnaryOp op;
+            int kind; // 0 逐位一致，1 允许 ulp 级偏差，2 不走向量路径
+        };
+        const std::vector<U> us = {{"Neg", MluUnaryOp::kNeg, 0},
+                                   {"Tanh", MluUnaryOp::kTanh, 0},
+                                   {"Reciprocal", MluUnaryOp::kReciprocal, 0},
+                                   {"Exp", MluUnaryOp::kExp, 1},
+                                   {"Sigmoid", MluUnaryOp::kSigmoid, 2},
+                                   {"Rsqrt", MluUnaryOp::kRsqrt, 2},
+                                   {"Log", MluUnaryOp::kLog, 2},
+                                   {"Sin", MluUnaryOp::kSin, 2}};
+        DevBuf x(n), g(n), o(n), r(n);
+        FillOps(g.h, 51u);
+        FillOps(x.h, 53u);
+        x.up();
+        g.up();
+        for (const auto &u : us) {
+            UnaryBackwardKernel<float><<<kDim, cnrtFuncTypeBlock, g_queue>>>(r.d, g.d, x.d, u.op, n);
+            const bool handled = infini_train::kernels::mlu::UnaryBackwardVecLaunchF32(o.d, g.d, x.d, u.op, n, g_queue);
+            CK(cnrtQueueSync(g_queue));
+            r.down();
+            o.down();
+            const Diff d = Compare(o.h, r.h);
+            bool ok = handled == (u.kind != 2);
+            if (u.kind == 0) {
+                ok = ok && d.mismatches == 0 && d.class_mismatches == 0;
+            } else if (u.kind == 1) {
+                ok = ok && d.class_mismatches == 0 && d.max_rel < 1e-6;
+            }
+            failures += ok ? 0 : 1;
+            printf("[%s] unbwd  %-10s n=%6lld | handled=%d bit diffs=%lld max_ulp=%lld max_rel=%.2e class diffs=%lld\n",
+                   ok ? " PASS " : " FAIL ", u.name, (long long)n, handled, d.mismatches, d.max_ulp, d.max_rel,
+                   d.class_mismatches);
+        }
+    }
+
+    // x^3 前反向逐位一致；其它指数不走向量路径
+    {
+        const int64_t n = 65537;
+        DevBuf x(n), g(n), of(n), rf(n), ob(n), rb(n);
+        FillOps(x.h, 61u);
+        FillOps(g.h, 67u);
+        x.up();
+        g.up();
+        struct P {
+            float e;
+            bool base;
+        };
+        for (const P &p : {P{3.0f, false}, P{2.0f, false}, P{3.0f, true}}) {
+            PowForwardKernel<float><<<kDim, cnrtFuncTypeBlock, g_queue>>>(rf.d, x.d, p.e, p.base, n);
+            PowBackwardKernel<float><<<kDim, cnrtFuncTypeBlock, g_queue>>>(rb.d, g.d, x.d, p.e, p.base, n);
+            const bool hf = infini_train::kernels::mlu::PowForwardVecLaunchF32(of.d, x.d, p.e, p.base, n, g_queue);
+            const bool hb
+                = infini_train::kernels::mlu::PowBackwardVecLaunchF32(ob.d, g.d, x.d, p.e, p.base, n, g_queue);
+            CK(cnrtQueueSync(g_queue));
+            rf.down();
+            rb.down();
+            of.down();
+            ob.down();
+            const int64_t bad = DiffCount(of.h, rf.h) + DiffCount(ob.h, rb.h);
+            const bool expect = (p.e == 3.0f && !p.base);
+            const bool ok = hf == expect && hb == expect && (!expect || bad == 0);
+            failures += ok ? 0 : 1;
+            printf("[%s] pow    e=%g scalar_is_base=%d n=%6lld | handled=%d/%d (expected %d) diffs(fwd+bwd)=%lld\n",
+                   ok ? " PASS " : " FAIL ", p.e, p.base ? 1 : 0, (long long)n, hf, hb, expect ? 1 : 0, bad);
+        }
+    }
+    printf("other float32 ops: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    return failures;
+}
+
+// 官方 batch 下 TP 路径交叉熵前向里的真实规模（每个 rank）
+static void Bench() {
+    struct Item {
+        const char *name;
+        int64_t rows, cols;
+        bool row_bcast;
+        MluBinaryOp op;
+        bool is_exp;
+    };
+    const std::vector<Item> items = {
+        {"case 8 (b40)  Sub", 2560, 25152, true, MluBinaryOp::kSub, false},
+        {"case 8 (b40)  Div", 2560, 25152, true, MluBinaryOp::kDiv, false},
+        {"case 8 (b40)  Exp", 2560, 25152, false, MluBinaryOp::kAdd, true},
+        {"case 4/5 (b40) Sub", 2560, 12576, true, MluBinaryOp::kSub, false},
+        {"case 4/5 (b40) Exp", 2560, 12576, false, MluBinaryOp::kAdd, true},
+        {"GELU mul (b40) same", 40, 98304, false, MluBinaryOp::kMul, false},
+    };
+    printf("%-22s %12s %10s %12s %10s\n", "bench", "elements", "ms", "M elem/s", "vs 60 s");
+    for (const auto &it : items) {
+        const int64_t n = it.rows * it.cols;
+        Timing tm;
+        std::string plan;
+        if (it.is_exp) {
+            RunExp(n, 0, &tm, false);
+        } else {
+            const std::vector<int64_t> a = {it.rows, it.cols};
+            const std::vector<int64_t> b
+                = it.row_bcast ? std::vector<int64_t>{it.rows, 1} : std::vector<int64_t>{it.rows, it.cols};
+            RunBinary(a, b, it.op, 4242u, &tm, &plan, false);
+        }
+        const double ms = tm.vec_us / 1000.0;
+        printf("%-22s %12lld %10.2f %12.1f %9.0fx\n", it.name, (long long)n, ms, n / (ms * 1e-3) / 1e6,
+               ms > 0 ? 60000.0 / ms : 0.0);
+    }
+    // 标量 kernel 的基准：n = 1e6
+    {
+        Timing tm;
+        std::string plan;
+        RunBinary({1000, 1000}, {1000, 1}, MluBinaryOp::kSub, 99u, &tm, &plan);
+        const double us_per_elem = tm.scalar_us / 1e6;
+        printf("scalar Sub row-bcast: %.0f us per 1e6 elements (%.2f us/elem) -> %.0f s for 64,389,120 elements\n",
+               tm.scalar_us, us_per_elem, us_per_elem * 64389120.0 * 1e-6);
+        RunExp(1000000, 0, &tm);
+        const double us_per_elem_exp = tm.scalar_us / 1e6;
+        printf("scalar Exp:            %.0f us per 1e6 elements (%.2f us/elem) -> %.0f s for 64,389,120 elements\n",
+               tm.scalar_us, us_per_elem_exp, us_per_elem_exp * 64389120.0 * 1e-6);
+    }
+}
+
+int main(int argc, char **argv) {
+    CK(cnrtSetDevice(0));
+    CK(cnrtQueueCreate(&g_queue));
+    const char *mode = argc > 1 ? argv[1] : "all";
+    int rc = 0;
+    if (!strcmp(mode, "all") || !strcmp(mode, "check")) {
+        rc |= CheckBinary();
+        rc |= CheckExp();
+        rc |= CheckOthers();
+    }
+    if (!strcmp(mode, "all") || !strcmp(mode, "bench")) {
+        Bench();
+    }
+    CK(cnrtQueueDestroy(g_queue));
+    return rc;
+}

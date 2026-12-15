@@ -4,9 +4,11 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
 constexpr uint32_t kDefaultTaskCount = 4;
 
 // Partition independent elements or rows using taskId and taskDim.
@@ -79,12 +81,20 @@ namespace infini_train::kernels::mlu {
 
 void AccumulateGradLaunch(const void *grad, float rate, void *tensor, MluScalarType type, int64_t num_elements,
                           cnrtQueue_t queue) {
+    if (FastPathEnabled() && AccumulateGradVecLaunch(grad, rate, tensor, type, num_elements, queue)) {
+        return;
+    }
     MLU_ACCUM_GRAD_FLOAT_SWITCH(AccumulateGradTyped, grad, rate, tensor, num_elements, queue)
 }
 
 void AdamAccumulateGradLaunch(const void *grad, void *param, void *m, void *v, float learning_rate, float beta1,
                               float beta2, float eps, float bias_correction_m, float bias_correction_v,
                               MluScalarType type, int64_t num_elements, cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && AdamAccumulateGradVecLaunch(grad, param, m, v, learning_rate, beta1, beta2, eps, bias_correction_m,
+                                       bias_correction_v, type, num_elements, queue)) {
+        return;
+    }
     MLU_ACCUM_GRAD_FLOAT_SWITCH(AdamAccumulateGradTyped, grad, param, m, v, learning_rate, beta1, beta2, eps,
                                 bias_correction_m, bias_correction_v, num_elements, queue)
 }

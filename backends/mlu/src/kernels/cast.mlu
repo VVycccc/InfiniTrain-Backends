@@ -5,9 +5,11 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace {
+using infini_train::kernels::mlu::MluScalarType;
 constexpr uint32_t kDefaultTaskCount = 4;
 
 // Partition independent elements or rows using taskId and taskDim.
@@ -95,6 +97,80 @@ void CastTyped(void *dst, const void *src, int64_t num_elements, cnrtQueue_t que
         <<<kDim, cnrtFuncTypeBlock, queue>>>(static_cast<Tdst *>(dst), static_cast<const Tsrc *>(src), num_elements);
 }
 
+// 向量版：bf16 / fp16 与 fp32 互转这四对。bf16 训练里 Cast 每步触发上百次，其中交叉熵前的 logits 在单卡
+// batch 80 下有 2.6 亿元素，上面的标量版（16 个 task 逐元素）会超过约 60 s 的设备看门狗。
+// 结果与 CastKernel 逐位相同（tests/cast_vec_test.mlu）；其余类型对仍走 CastKernel。
+// MLU_EW_FAST=0 时关闭，回到标量版。
+constexpr int64_t kCastVecChunk = 16384;
+constexpr int kCastVecAlign = 128; // 16 位浮点的向量指令要求元素数是 128 的倍数
+constexpr int kCastVecPadded = kCastVecChunk + kCastVecAlign;
+
+cnrtDim3_t CastVecGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+inline __mlu_device__ void CastVecOp(bfloat16_t *dst, const float *src, int n) { __bang_float2bfloat16(dst, src, n); }
+inline __mlu_device__ void CastVecOp(float *dst, const bfloat16_t *src, int n) { __bang_bfloat162float(dst, src, n); }
+inline __mlu_device__ void CastVecOp(half *dst, const float *src, int n) { __bang_float2half(dst, src, n); }
+inline __mlu_device__ void CastVecOp(float *dst, const half *src, int n) { __bang_half2float(dst, src, n); }
+
+// 尾块不足对齐长度的部分不拷入、不拷出，只让向量指令多算几 lane。
+template <typename Tdst, typename Tsrc> __mlu_global__ void CastVecKernel(Tdst *dst, const Tsrc *src, int64_t size) {
+    __nram__ Tsrc xs[kCastVecPadded];
+    __nram__ Tdst xd[kCastVecPadded];
+    for (int64_t base = static_cast<int64_t>(taskId) * kCastVecChunk; base < size;
+         base += static_cast<int64_t>(taskDim) * kCastVecChunk) {
+        const int64_t remaining = size - base;
+        const int len = remaining < kCastVecChunk ? static_cast<int>(remaining) : static_cast<int>(kCastVecChunk);
+        const int lenp = (len + kCastVecAlign - 1) / kCastVecAlign * kCastVecAlign;
+        __memcpy(xs, src + base, len * sizeof(Tsrc), GDRAM2NRAM);
+        CastVecOp(xd, xs, lenp);
+        __memcpy(dst + base, xd, len * sizeof(Tdst), NRAM2GDRAM);
+    }
+}
+
+// 支持向量化的四对类型：启动向量 kernel 并返回 true。
+bool CastVecLaunch(void *dst, const void *src, MluScalarType dst_type, MluScalarType src_type, int64_t num_elements,
+                   cnrtQueue_t queue) {
+    if (!infini_train::kernels::mlu::FastPathEnabled() || num_elements <= 0) {
+        return false;
+    }
+    const bool bf = dst_type == MluScalarType::kBF16, f = dst_type == MluScalarType::kF32,
+               h = dst_type == MluScalarType::kF16;
+    const bool sbf = src_type == MluScalarType::kBF16, sf = src_type == MluScalarType::kF32,
+               sh = src_type == MluScalarType::kF16;
+    if (bf && sf) {
+        CastVecKernel<bfloat16_t, float><<<CastVecGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<bfloat16_t *>(dst), static_cast<const float *>(src), num_elements);
+        return true;
+    }
+    if (f && sbf) {
+        CastVecKernel<float, bfloat16_t><<<CastVecGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<float *>(dst), static_cast<const bfloat16_t *>(src), num_elements);
+        return true;
+    }
+    if (h && sf) {
+        CastVecKernel<half, float><<<CastVecGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<half *>(dst), static_cast<const float *>(src), num_elements);
+        return true;
+    }
+    if (f && sh) {
+        CastVecKernel<float, half><<<CastVecGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<float *>(dst), static_cast<const half *>(src), num_elements);
+        return true;
+    }
+    return false;
+}
+
 #define MLU_CAST_SRC_SWITCH(Tdst)                                                                                      \
     switch (src_type) {                                                                                                \
     case MluScalarType::kBool:                                                                                         \
@@ -143,6 +219,9 @@ namespace infini_train::kernels::mlu {
 
 void CastLaunch(void *dst, const void *src, MluScalarType dst_type, MluScalarType src_type, int64_t num_elements,
                 cnrtQueue_t queue) {
+    if (CastVecLaunch(dst, src, dst_type, src_type, num_elements, queue)) {
+        return;
+    }
     switch (dst_type) {
     case MluScalarType::kBool:
         MLU_CAST_SRC_SWITCH(bool)

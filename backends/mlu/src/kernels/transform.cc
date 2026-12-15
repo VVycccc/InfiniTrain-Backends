@@ -173,44 +173,53 @@ std::shared_ptr<Tensor> TransposeBackward(const std::shared_ptr<Tensor> &grad_ou
 std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &mask,
                                     float value) {
     CHECK(input->GetDevice() == mask->GetDevice()) << "Mask and input must be on the same device";
-    const auto &shape = input->Dims();
-    const auto &mask_shape = mask->Dims();
-    const bool lead = DecideMaskLead(shape, mask_shape);
     const auto dtype = input->Dtype();
-    auto output = std::make_shared<Tensor>(shape, dtype, input->GetDevice());
+    auto mask_casted = mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
+    // The mask is aligned to either the leading or the trailing axes of the input and
+    // each mask entry covers an `inner` run, so the kernel needs no broadcast copy.
+    const bool lead = DecideMaskLead(input->Dims(), mask_casted->Dims());
+    auto output = std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
     if (!input->NumElements()) {
         return output;
     }
-    auto values = mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
-    const size_t offset = lead ? 0 : shape.size() - mask_shape.size();
-    size_t end = mask_shape.size();
-    while (end && mask_shape[end - 1] == 1) { --end; }
-    size_t first = 0;
-    while (first < end && mask_shape[first] == 1) { ++first; }
-    // Outer repeats and inner runs need no copies. Only expand singleton axes between varying mask axes.
-    for (size_t axis = first; axis < end; ++axis) {
-        if (mask_shape[axis] == 1 && shape[offset + axis] != 1) {
-            const auto &repeat
-                = Dispatcher::Instance().GetKernel({input->GetDevice().type(), "RepeatInterleaveForward"});
-            values = repeat.Call<std::shared_ptr<Tensor>, const std::shared_ptr<Tensor> &, int64_t, int64_t>(
-                values, shape[offset + axis], static_cast<int64_t>(axis));
-        }
-    }
-    int64_t inner = 1;
-    for (size_t axis = offset + end; axis < shape.size(); ++axis) { inner *= shape[axis]; }
+
+    const int64_t mask_extent = mask_casted->NumElements();
+    const int64_t num_elements = input->NumElements();
+    const int64_t inner = num_elements / mask_extent;
     const auto queue = CurrentQueue(input->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
         dtype,
         [=]<typename T>() {
-            MaskForwardLaunch(input->DataPtr(), values->DataPtr(), output->DataPtr(), value, values->NumElements(),
-                              inner, input->NumElements(), MluTypeTag<T>(), queue);
+            MaskForwardLaunch(input->DataPtr(), mask_casted->DataPtr(), output->DataPtr(), value, lead, mask_extent,
+                              inner, num_elements, MluTypeTag<T>(), queue);
+            ::infini_train::core::mlu::DebugSyncQueue(queue, "MaskForward");
         },
         "MLU MaskForward");
     return output;
 }
 
 std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output, const std::shared_ptr<Tensor> &mask) {
-    return MaskForward(grad_output, mask, 0.0f);
+    const auto dtype = grad_output->Dtype();
+    auto mask_casted = mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
+    const bool lead = DecideMaskLead(grad_output->Dims(), mask_casted->Dims());
+    auto grad_input = std::make_shared<Tensor>(grad_output->Dims(), dtype, grad_output->GetDevice());
+    if (!grad_output->NumElements()) {
+        return grad_input;
+    }
+
+    const int64_t mask_extent = mask_casted->NumElements();
+    const int64_t num_elements = grad_output->NumElements();
+    const int64_t inner = num_elements / mask_extent;
+    const auto queue = CurrentQueue(grad_output->GetDevice());
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
+        dtype,
+        [=]<typename T>() {
+            MaskBackwardLaunch(grad_output->DataPtr(), mask_casted->DataPtr(), grad_input->DataPtr(), lead, mask_extent,
+                               inner, num_elements, MluTypeTag<T>(), queue);
+            ::infini_train::core::mlu::DebugSyncQueue(queue, "MaskBackward");
+        },
+        "MLU MaskBackward");
+    return grad_input;
 }
 
 // ----------------------------- Slice -----------------------------

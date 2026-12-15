@@ -1,0 +1,1438 @@
+// float32 逐元素算子的向量化路径（NRAM 分块 + 向量指令）。纯 BANG C kernel + 启动器，不含框架头。
+// 分发在 elementwise.mlu 的 UnaryForwardLaunch / BinaryForwardLaunch；独立回归见
+// tests/elementwise_vec_test.mlu。
+//
+// 背景：TP>1 时 loss 走 VocabParallelCrossEntropy::Forward，它由基础算子组合，其中作用在整张 logits 上的
+// Sub / Exp / Div 是逐元素标量循环。官方 batch 下单个 kernel 要跑数分钟，超过设备任务约 60 s 的看门狗
+// （100121 CN_INVOKE_ERROR_EXECUTED_TIMEOUT）。本文件的向量化路径只针对 float32，其余类型和算子
+// 仍走 elementwise.mlu 的标量 kernel。
+//
+// 写法约束（本机实测）：标量代码逐元素访问 NRAM 一次约 4 µs，一条 16384 元素的向量指令约 14 µs。
+// 所以这里的数据路径上没有任何逐元素标量循环；分块尾部 [len, lenp) 的补齐区不初始化，也不写回。
+//
+// 二元：out 与 a 同布局（连续），b 右对齐广播。把 out 切成"段"，段内 b 要么与 a 同步前进，要么是一个标量：
+//  - 尾部若干维 b_shape == a_shape（b 与 a 一起连续前进）：段 = 这些维张成的块；
+//  - 否则最内维 b_shape == 1（b 广播）：段 = 尾部 b_shape == 1 的连续维，段内 b 是一个标量。
+// 段外的维每段只做一次标量下标运算求 b 的基址。Add/Sub/Mul/Div 是 IEEE 单次舍入，向量指令与标量逐位一致。
+//
+// Exp：输入夹到 [EvExpLo, EvExpCap] 后用向量多项式（算法同 cross_entropy.mlu 的 CeExp），再按原输入修正：
+//  - x < EvExpLo（含 -inf）：结果取 0；
+//  - x 超过 float 溢出点：2^(nf-127) 自然溢出为 inf，与 expf 一致；
+//  - NaN：原样透传。
+// 多项式与标量 expf 相差 1~2 ulp（相对偏差 ≤ 1e-7），不逐位一致。
+//
+// 另有同一文件里的其余 float32 精确算子：标量 Add/Mul 及反向、无广播二元反向、一元反向（Neg/Exp/Tanh/
+// Reciprocal）、x^3 前反向。它们只做 IEEE 单次舍入的加减乘除，运算顺序与标量版相同，结果逐位一致。
+//
+// bf16 / fp16 的二元前向（BinaryForwardVecLaunch16）是唯一的非 float32 路径：算法与标量 kernel 相同
+// （操作数转 fp32 运算，结果舍入回 16 位），只是转换和运算都用向量指令。LoRA 在 bf16 下有 base + lora_out
+// 这样的 bf16 + bf16 大张量运算，单卡 batch 80 时标量 kernel 超过看门狗。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_fast_path.h"
+
+namespace {
+using infini_train::kernels::mlu::MluBinaryOp;
+using infini_train::kernels::mlu::MluBroadcastMeta;
+using infini_train::kernels::mlu::MluScalarType;
+using infini_train::kernels::mlu::MluUnaryOp;
+
+constexpr int64_t EvChunkElems = 16384;
+constexpr int EvVecAlign = 64;
+constexpr int EvChunkPadded = EvChunkElems + EvVecAlign;
+
+// Exp 的快速范围：下限保证结果 ≥ 最小规格化数（再低 expf 的结果是 0），上限只需让 nf·ln2 的舍入无害
+constexpr float EvExpLo = -104.0f;
+constexpr float EvExpCap = 10000.0f;
+
+// Block 任务 + dim = {4, cluster 数, 1}：taskDim 等于设备的 MLU core 总数（MLU590 为 32）。
+cnrtDim3_t EvGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+// x = op(x, y) 或 op(x, bval)，n 为 64 的倍数。kScalarB 时不读 y。
+template <bool kScalarB> __mlu_device__ void EvApply(float *x, const float *y, float bval, MluBinaryOp op, int n) {
+    switch (op) {
+    case MluBinaryOp::kAdd:
+        if constexpr (kScalarB) {
+            __bang_add_scalar(x, x, bval, n);
+        } else {
+            __bang_add(x, x, y, n);
+        }
+        return;
+    case MluBinaryOp::kSub:
+        if constexpr (kScalarB) {
+            __bang_sub_scalar(x, x, bval, n);
+        } else {
+            __bang_sub(x, x, y, n);
+        }
+        return;
+    case MluBinaryOp::kMul:
+        if constexpr (kScalarB) {
+            __bang_mul_scalar(x, x, bval, n);
+        } else {
+            __bang_mul(x, x, y, n);
+        }
+        return;
+    case MluBinaryOp::kDiv:
+        if constexpr (kScalarB) {
+            __bang_div(x, x, bval, n);
+        } else {
+            __bang_div(x, x, y, n);
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+// 工作项 = (段, 块)：段长 inner，每段 chunks_per_seg 块，共 num_items 项，按 taskId 轮转。
+template <bool kScalarB>
+__mlu_global__ void EvBinaryKernel(float *out, const float *a, const float *b, MluBinaryOp op, MluBroadcastMeta meta,
+                                   int outer_ndim, int64_t inner, int64_t chunks_per_seg, int64_t num_items) {
+    __nram__ float x[EvChunkPadded];
+    __nram__ float y[EvChunkPadded];
+
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t seg = w / chunks_per_seg;
+        const int64_t off = (w % chunks_per_seg) * EvChunkElems;
+        const int64_t remaining = inner - off;
+        const int len = remaining < EvChunkElems ? static_cast<int>(remaining) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign - 1) / EvVecAlign * EvVecAlign;
+
+        int64_t b_base = 0;
+        const int64_t seg_start = seg * inner;
+        for (int d = 0; d < outer_ndim; ++d) {
+            if (meta.b_shape[d] > 1) {
+                const int64_t coord = (seg_start / meta.out_strides[d]) % meta.a_shape[d];
+                b_base += coord * meta.b_strides[d];
+            }
+        }
+
+        __memcpy(x, a + seg_start + off, len * sizeof(float), GDRAM2NRAM);
+        if constexpr (kScalarB) {
+            EvApply<true>(x, nullptr, b[b_base], op, lenp);
+        } else {
+            __memcpy(y, b + b_base + off, len * sizeof(float), GDRAM2NRAM);
+            EvApply<false>(x, y, 0.0f, op, lenp);
+        }
+        __memcpy(out + seg_start + off, x, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+constexpr int EvVecAlign16 = 128; // 16 位浮点的向量转换指令要求元素数是 128 的倍数
+constexpr int EvChunkPadded16 = EvChunkElems + EvVecAlign16;
+
+inline __mlu_device__ void EvToF32(float *dst, const bfloat16_t *src, int n) { __bang_bfloat162float(dst, src, n); }
+inline __mlu_device__ void EvToF32(float *dst, const half *src, int n) { __bang_half2float(dst, src, n); }
+inline __mlu_device__ void EvFromF32(bfloat16_t *dst, const float *src, int n) { __bang_float2bfloat16(dst, src, n); }
+inline __mlu_device__ void EvFromF32(half *dst, const float *src, int n) { __bang_float2half(dst, src, n); }
+
+// bf16 / fp16 二元前向：算法与标量 kernel 相同（操作数转 fp32 运算，结果舍入回 16 位），只是转换和运算都用
+// 向量指令。LoRA 在 bf16 下有 base + lora_out 这样的 bf16 + bf16 大张量运算，单卡 batch 80 时标量版会超过看门狗。
+// 切分与 EvBinaryKernel 相同。
+template <bool kScalarB, typename T>
+__mlu_global__ void EvBinary16Kernel(T *out, const T *a, const T *b, MluBinaryOp op, MluBroadcastMeta meta,
+                                     int outer_ndim, int64_t inner, int64_t chunks_per_seg, int64_t num_items) {
+    __nram__ T xa[EvChunkPadded16];
+    __nram__ T xb[EvChunkPadded16];
+    __nram__ float x[EvChunkPadded16];
+    __nram__ float y[EvChunkPadded16];
+
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t seg = w / chunks_per_seg;
+        const int64_t off = (w % chunks_per_seg) * EvChunkElems;
+        const int64_t remaining = inner - off;
+        const int len = remaining < EvChunkElems ? static_cast<int>(remaining) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign16 - 1) / EvVecAlign16 * EvVecAlign16;
+
+        int64_t b_base = 0;
+        const int64_t seg_start = seg * inner;
+        for (int d = 0; d < outer_ndim; ++d) {
+            if (meta.b_shape[d] > 1) {
+                const int64_t coord = (seg_start / meta.out_strides[d]) % meta.a_shape[d];
+                b_base += coord * meta.b_strides[d];
+            }
+        }
+
+        __memcpy(xa, a + seg_start + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, xa, lenp);
+        if constexpr (kScalarB) {
+            EvApply<true>(x, nullptr, static_cast<float>(b[b_base]), op, lenp);
+        } else {
+            __memcpy(xb, b + b_base + off, len * sizeof(T), GDRAM2NRAM);
+            EvToF32(y, xb, lenp);
+            EvApply<false>(x, y, 0.0f, op, lenp);
+        }
+        EvFromF32(xa, x, lenp);
+        __memcpy(out + seg_start + off, xa, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+void EvBinary16Dispatch(void *out, const void *a, const void *b, MluBinaryOp op, const MluBroadcastMeta &meta,
+                        bool scalar_b, int outer_ndim, int64_t inner, int64_t chunks_per_seg, int64_t num_items,
+                        cnrtQueue_t queue) {
+    auto *o = static_cast<T *>(out);
+    auto *pa = static_cast<const T *>(a);
+    auto *pb = static_cast<const T *>(b);
+    if (scalar_b) {
+        EvBinary16Kernel<true, T>
+            <<<EvGrid(), cnrtFuncTypeBlock, queue>>>(o, pa, pb, op, meta, outer_ndim, inner, chunks_per_seg, num_items);
+    } else {
+        EvBinary16Kernel<false, T>
+            <<<EvGrid(), cnrtFuncTypeBlock, queue>>>(o, pa, pb, op, meta, outer_ndim, inner, chunks_per_seg, num_items);
+    }
+}
+
+// dst[i] = exp(src[i])，n 为 64 的倍数；src 必须已落在 [EvExpLo, EvExpCap] 内。dst 可与 src 同址，
+// t / p / q 为 n 个元素的暂存区。2^nf 拆成 2^(min(nf,63)+64) · 2^(max(nf-127,-64)) 两个规格化因子，
+// 所以 nf > 63 时结果自然溢出为 inf。
+__mlu_device__ void EvExpVec(float *dst, float *t, float *p, float *q, float *src, int n) {
+    // nf = round(x·log2e)，余项 r = x − nf·ln2 落在 ±ln2/2 内
+    __bang_mul_scalar(t, src, 1.4426950408889634f, n);
+    __bang_add_scalar(t, t, 0.5f, n);
+    __bang_floor(t, t, n);
+    // Cody-Waite：ln2_hi 低 12 位为 0，|nf| < 4096 时 nf·ln2_hi 在 FP32 里精确
+    __bang_mul_scalar(p, t, 0.693145751953125f, n);
+    __bang_sub(p, src, p, n);
+    __bang_mul_scalar(dst, t, 1.428606765330187e-06f, n);
+    __bang_sub(p, p, dst, n);
+    // 第二个指数只依赖 nf，必须在改写 t 之前算出
+    __bang_sub_scalar(q, t, 127.0f, n);
+    __bang_maximum_scalar(q, q, -64.0f, n);
+    __bang_minimum_scalar(t, t, 63.0f, n);
+    __bang_add_scalar(t, t, 64.0f, n);
+    // exp(r) ≈ Σ_{k≤7} r^k/k!（|r| ≤ 0.35 时截断误差 5e-9），Horner 求值
+    __bang_mul_scalar(dst, p, 1.9841269841269841e-04f, n);
+    __bang_add_scalar(dst, dst, 1.3888888888888889e-03f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 8.3333333333333333e-03f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 4.1666666666666664e-02f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 1.6666666666666667e-01f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 0.5f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 1.0f, n);
+    __bang_mul(dst, dst, p, n);
+    __bang_add_scalar(dst, dst, 1.0f, n);
+    // 2^nf：整数点的 __bang_pow2 精确
+    __bang_pow2(t, t, n);
+    __bang_pow2(q, q, n);
+    __bang_mul(dst, dst, t, n);
+    __bang_mul(dst, dst, q, n);
+}
+
+__mlu_global__ void EvExpKernel(float *out, const float *in, int64_t n) {
+    __nram__ float x[EvChunkPadded];
+    __nram__ float c[EvChunkPadded];
+    __nram__ float t[EvChunkPadded];
+    __nram__ float p[EvChunkPadded];
+    __nram__ float q[EvChunkPadded];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvChunkElems;
+        const int64_t remaining = n - off;
+        const int len = remaining < EvChunkElems ? static_cast<int>(remaining) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign - 1) / EvVecAlign * EvVecAlign;
+
+        __memcpy(x, in + off, len * sizeof(float), GDRAM2NRAM);
+        __bang_maximum_scalar(c, x, EvExpLo, lenp);
+        __bang_minimum_scalar(c, c, EvExpCap, lenp);
+        EvExpVec(c, t, p, q, c, lenp);
+        // x < EvExpLo（含 -inf）：t = 0，把结果乘成 +0（c 恒为非负有限数）
+        __bang_ge_scalar(t, x, EvExpLo, lenp);
+        __bang_mul(c, c, t, lenp);
+        // NaN 透传：le(x,x) 对 NaN 为 0、其余为 1（实测），所以 le/le−1 只在 NaN 位置是 0/0−1 = NaN，其余为 0
+        __bang_le(t, x, x, lenp);
+        __bang_div(t, t, t, lenp);
+        __bang_sub_scalar(t, t, 1.0f, lenp);
+        __bang_add(c, c, t, lenp);
+        __memcpy(out + off, c, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+// 判断 float32 二元前向能否走向量路径，并给出切分：inner 为段长，*outer_ndim 为段外维数，
+// *scalar_b 表示段内 b 是否为单个标量。
+bool EvBinaryPlan(MluBinaryOp op, const MluBroadcastMeta &meta, int64_t num_elements, int64_t *inner, int *outer_ndim,
+                  bool *scalar_b) {
+    switch (op) {
+    case MluBinaryOp::kAdd:
+    case MluBinaryOp::kSub:
+    case MluBinaryOp::kMul:
+    case MluBinaryOp::kDiv:
+        break;
+    default:
+        return false;
+    }
+    if (meta.ndim < 1 || meta.ndim > MLU_MAX_BROADCAST_DIMS || num_elements <= 0) {
+        return false;
+    }
+    int64_t numel = 1;
+    for (int d = 0; d < meta.ndim; ++d) {
+        // a 必须与 out 同形状、同布局（连续）
+        if (meta.a_shape[d] <= 0 || meta.a_strides[d] != meta.out_strides[d]) {
+            return false;
+        }
+        numel *= meta.a_shape[d];
+    }
+    if (numel != num_elements) {
+        return false;
+    }
+
+    // b_shape[d] 只能是 1 或 a_shape[d]。段的类型由最内维决定，两类维不能混进同一个段。
+    int trailing = 0;
+    if (meta.b_shape[meta.ndim - 1] == meta.a_shape[meta.ndim - 1]) {
+        // b 与 a 在尾部同步前进
+        while (trailing < meta.ndim) {
+            const int d = meta.ndim - 1 - trailing;
+            if (meta.b_shape[d] != meta.a_shape[d] || meta.b_strides[d] != meta.out_strides[d]) {
+                break;
+            }
+            ++trailing;
+        }
+    } else {
+        // b 在最内维上广播
+        *scalar_b = true;
+        while (trailing < meta.ndim && meta.b_shape[meta.ndim - 1 - trailing] == 1) { ++trailing; }
+    }
+    if (trailing == 0) {
+        return false;
+    }
+    *outer_ndim = meta.ndim - trailing;
+    // 段 = 尾部 trailing 维张成的块，out_strides[d] 是不含第 d 维本身的步长
+    *inner = (*outer_ndim == 0) ? num_elements : meta.out_strides[*outer_ndim - 1];
+    return *inner > 0 && num_elements % *inner == 0;
+}
+
+// ----------------------------- 其余 float32 精确算子 -----------------------------
+// 以下 kernel 只做 IEEE 单次舍入的加减乘除，运算顺序与标量版相同，结果逐位一致。
+
+// 第 ch 块的起点、有效长度和补齐到 64 的长度
+__mlu_device__ void EvChunkBounds(int64_t n, int64_t ch, int64_t *off, int *len, int *lenp) {
+    const int64_t o = ch * EvChunkElems;
+    const int64_t remaining = n - o;
+    const int l = remaining < EvChunkElems ? static_cast<int>(remaining) : static_cast<int>(EvChunkElems);
+    *off = o;
+    *len = l;
+    *lenp = (l + EvVecAlign - 1) / EvVecAlign * EvVecAlign;
+}
+
+// 一元反向：Neg / Exp / Tanh / Reciprocal
+__mlu_global__ void EvUnaryBwdKernel(float *grad_in, const float *grad_out, const float *aux, MluUnaryOp op,
+                                     int64_t n) {
+    __nram__ float x[EvChunkPadded];
+    __nram__ float y[EvChunkPadded];
+    __nram__ float t[EvChunkPadded];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        int64_t off = 0;
+        int len = 0, lenp = 0;
+        EvChunkBounds(n, ch, &off, &len, &lenp);
+        __memcpy(x, grad_out + off, len * sizeof(float), GDRAM2NRAM);
+        __memcpy(y, aux + off, len * sizeof(float), GDRAM2NRAM);
+        switch (op) {
+        case MluUnaryOp::kNeg:
+            __bang_neg(x, x, lenp);
+            break;
+        case MluUnaryOp::kExp:
+            __bang_mul(x, x, y, lenp);
+            break;
+        case MluUnaryOp::kTanh:
+            __bang_mul(t, y, y, lenp);
+            __bang_sub_scalar(t, 1.0f, t, lenp);
+            __bang_mul(x, x, t, lenp);
+            break;
+        case MluUnaryOp::kReciprocal:
+            __bang_neg(t, x, lenp);
+            __bang_mul(y, y, y, lenp);
+            __bang_div(x, t, y, lenp);
+            break;
+        default:
+            break;
+        }
+        __memcpy(grad_in + off, x, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+// x^3（NewGELU 固定用到）：out = (x·x)·x；反向 grad = (g·e)·(x·x)
+__mlu_global__ void EvPow3Kernel(float *out, const float *in, int64_t n) {
+    __nram__ float x[EvChunkPadded];
+    __nram__ float t[EvChunkPadded];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        int64_t off = 0;
+        int len = 0, lenp = 0;
+        EvChunkBounds(n, ch, &off, &len, &lenp);
+        __memcpy(x, in + off, len * sizeof(float), GDRAM2NRAM);
+        __bang_mul(t, x, x, lenp);
+        __bang_mul(x, t, x, lenp);
+        __memcpy(out + off, x, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+__mlu_global__ void EvPow3BwdKernel(float *grad_in, const float *grad_out, const float *in, float exponent, int64_t n) {
+    __nram__ float x[EvChunkPadded];
+    __nram__ float y[EvChunkPadded];
+    __nram__ float t[EvChunkPadded];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        int64_t off = 0;
+        int len = 0, lenp = 0;
+        EvChunkBounds(n, ch, &off, &len, &lenp);
+        __memcpy(x, grad_out + off, len * sizeof(float), GDRAM2NRAM);
+        __memcpy(y, in + off, len * sizeof(float), GDRAM2NRAM);
+        __bang_mul(t, y, y, lenp);
+        __bang_mul_scalar(x, x, exponent, lenp);
+        __bang_mul(x, x, t, lenp);
+        __memcpy(grad_in + off, x, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+// 标量二元（Add / Mul）及其反向
+template <bool kIsMul> __mlu_global__ void EvScalarKernel(float *out, const float *in, float scalar, int64_t n) {
+    __nram__ float x[EvChunkPadded];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        int64_t off = 0;
+        int len = 0, lenp = 0;
+        EvChunkBounds(n, ch, &off, &len, &lenp);
+        __memcpy(x, in + off, len * sizeof(float), GDRAM2NRAM);
+        if constexpr (kIsMul) {
+            __bang_mul_scalar(x, x, scalar, lenp);
+        } else {
+            __bang_add_scalar(x, x, scalar, lenp);
+        }
+        __memcpy(out + off, x, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+__mlu_global__ void EvScalarBwdKernel(float *grad_in, const float *grad_out, float scalar, int64_t n, bool is_mul) {
+    __nram__ float x[EvChunkPadded];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        int64_t off = 0;
+        int len = 0, lenp = 0;
+        EvChunkBounds(n, ch, &off, &len, &lenp);
+        __memcpy(x, grad_out + off, len * sizeof(float), GDRAM2NRAM);
+        if (is_mul) {
+            __bang_mul_scalar(x, x, scalar, lenp);
+        }
+        __memcpy(grad_in + off, x, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+// 无广播的二元反向：a / b 与 out 同形状同布局
+__mlu_global__ void EvBinaryBwdKernel(float *grad_a, float *grad_b, const float *grad_out, const float *a,
+                                      const float *b, MluBinaryOp op, int64_t n) {
+    __nram__ float x[EvChunkPadded];
+    __nram__ float y[EvChunkPadded];
+    __nram__ float z[EvChunkPadded];
+    __nram__ float t[EvChunkPadded];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        int64_t off = 0;
+        int len = 0, lenp = 0;
+        EvChunkBounds(n, ch, &off, &len, &lenp);
+        __memcpy(x, grad_out + off, len * sizeof(float), GDRAM2NRAM);
+        __memcpy(y, a + off, len * sizeof(float), GDRAM2NRAM);
+        __memcpy(z, b + off, len * sizeof(float), GDRAM2NRAM);
+        const int bytes = len * sizeof(float);
+        switch (op) {
+        case MluBinaryOp::kAdd:
+            __memcpy(grad_a + off, x, bytes, NRAM2GDRAM);
+            __memcpy(grad_b + off, x, bytes, NRAM2GDRAM);
+            break;
+        case MluBinaryOp::kSub:
+            __bang_neg(t, x, lenp);
+            __memcpy(grad_a + off, x, bytes, NRAM2GDRAM);
+            __memcpy(grad_b + off, t, bytes, NRAM2GDRAM);
+            break;
+        case MluBinaryOp::kMul:
+            // grad_a = g·b，grad_b = g·a
+            __bang_mul(t, x, z, lenp);
+            __bang_mul(x, x, y, lenp);
+            __memcpy(grad_a + off, t, bytes, NRAM2GDRAM);
+            __memcpy(grad_b + off, x, bytes, NRAM2GDRAM);
+            break;
+        case MluBinaryOp::kDiv:
+            // grad_a = g / b，grad_b = ((-g)·a) / (b·b)
+            __bang_neg(t, x, lenp);
+            __bang_mul(t, t, y, lenp);
+            __bang_mul(y, z, z, lenp);
+            __bang_div(t, t, y, lenp);
+            __bang_div(x, x, z, lenp);
+            __memcpy(grad_a + off, x, bytes, NRAM2GDRAM);
+            __memcpy(grad_b + off, t, bytes, NRAM2GDRAM);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+bool EvIsArithmetic(MluBinaryOp op) {
+    return op == MluBinaryOp::kAdd || op == MluBinaryOp::kSub || op == MluBinaryOp::kMul || op == MluBinaryOp::kDiv;
+}
+
+// 无广播反向的条件：a、b 与 out 同形状，且都是连续布局
+bool EvBinaryBwdPlan(MluBinaryOp op, const MluBroadcastMeta &meta, int64_t numel_out) {
+    if (!EvIsArithmetic(op) || meta.ndim < 1 || meta.ndim > MLU_MAX_BROADCAST_DIMS || numel_out <= 0) {
+        return false;
+    }
+    int64_t numel = 1;
+    for (int d = 0; d < meta.ndim; ++d) {
+        if (meta.a_shape[d] != meta.b_shape[d] || meta.a_shape[d] <= 0 || meta.a_strides[d] != meta.out_strides[d]
+            || meta.b_strides[d] != meta.out_strides[d]) {
+            return false;
+        }
+        numel *= meta.a_shape[d];
+    }
+    return numel == numel_out;
+}
+
+bool EvUnaryBwdSupported(MluUnaryOp op) {
+    return op == MluUnaryOp::kNeg || op == MluUnaryOp::kExp || op == MluUnaryOp::kTanh || op == MluUnaryOp::kReciprocal;
+}
+
+// ----------------------------- 广播二元反向 -----------------------------
+// b 广播时（典型是 Linear 的 bias：b = [.., n]），grad_b 的每个元素 = Σ_j EvalB(g, a, b)，j 枚举被广播的维。
+// 标量版对每个元素逐行做 float 顺序加法。这里保持完全相同的加法序列：行 j 仍然串行、顺序相同，只是把每行
+// 最后 L 个连续分量交给向量指令同时处理，所以逐位一致。要求最后一维没有被广播（b_shape[last] == out[last]）；
+// b = [.., 1] 这类沿最后一维广播的不在本 kernel 的覆盖范围内，仍走标量版。
+// grad_a 一侧：Add / Sub 就是 g 的拷贝；Mul / Div 就是前向的 g*b / g/b。
+
+struct EvReduceMeta {
+    int32_t nfix; // 未被广播的维数（不含最后一维）
+    int32_t ncol; // 被广播的维数
+    int64_t collapsed;
+    int64_t L;
+    int64_t fix_div[MLU_MAX_BROADCAST_DIMS];
+    int64_t fix_mod[MLU_MAX_BROADCAST_DIMS];
+    int64_t fix_stride[MLU_MAX_BROADCAST_DIMS];
+    int64_t col_extent[MLU_MAX_BROADCAST_DIMS];
+    int64_t col_stride[MLU_MAX_BROADCAST_DIMS];
+};
+
+// kNeedsAB：Mul / Div 要读 a 和 b；Add / Sub 的公式不读（调用方也传 g 占位）
+template <bool kNeedsAB>
+__mlu_global__ void EvBinaryBwdReduceKernel(float *grad_b, const float *g, const float *a, const float *b,
+                                            MluBinaryOp op, EvReduceMeta m, int64_t num_items) {
+    __nram__ float x[EvChunkPadded];
+    __nram__ float y[EvChunkPadded];
+    __nram__ float z[EvChunkPadded];
+    __nram__ float acc[EvChunkPadded];
+
+    const int64_t chunks = (m.L + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t q = w / chunks;
+        const int64_t off = (w % chunks) * EvChunkElems;
+        const int64_t remaining = m.L - off;
+        const int len = remaining < EvChunkElems ? static_cast<int>(remaining) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign - 1) / EvVecAlign * EvVecAlign;
+
+        // 输出行 q 在 out 里的基址（被广播的维坐标取 0）
+        int64_t base = 0;
+        for (int d = 0; d < m.nfix; ++d) {
+            const int64_t coord = ((q * m.L) / m.fix_div[d]) % m.fix_mod[d];
+            base += coord * m.fix_stride[d];
+        }
+        if constexpr (kNeedsAB) {
+            __memcpy(z, b + q * m.L + off, len * sizeof(float), GDRAM2NRAM);
+        }
+        int64_t coord[MLU_MAX_BROADCAST_DIMS];
+        for (int d = 0; d < MLU_MAX_BROADCAST_DIMS; ++d) { coord[d] = 0; }
+        for (int64_t j = 0; j < m.collapsed; ++j) {
+            int64_t row = base;
+            for (int d = 0; d < m.ncol; ++d) { row += coord[d] * m.col_stride[d]; }
+            __memcpy(x, g + row + off, len * sizeof(float), GDRAM2NRAM);
+            if constexpr (kNeedsAB) {
+                __memcpy(y, a + row + off, len * sizeof(float), GDRAM2NRAM);
+                if (op == MluBinaryOp::kMul) {
+                    __bang_mul(x, x, y, lenp); // g * a
+                } else {
+                    __bang_neg(x, x, lenp);    // -g
+                    __bang_mul(x, x, y, lenp); // (-g) * a
+                    __bang_mul(y, z, z, lenp); // b * b
+                    __bang_div(x, x, y, lenp); // ((-g) * a) / (b * b)
+                }
+            } else if (op == MluBinaryOp::kSub) {
+                __bang_neg(x, x, lenp); // -g
+            }
+            if (j == 0) {
+                __bang_add_scalar(acc, x, 0.0f, lenp); // 标量版第一项是 0.0f + term
+            } else {
+                __bang_add(acc, acc, x, lenp);
+            }
+            // 混合进制进位：与标量版一致，最内（最后一个）被广播的维变化最快
+            for (int d = m.ncol - 1; d >= 0; --d) {
+                if (++coord[d] < m.col_extent[d]) {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+        __memcpy(grad_b + q * m.L + off, acc, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+// grad_a = 0.0f + g：标量版从 acc = 0.0f 起累加，-0 会变成 +0，这里保持相同
+__mlu_global__ void EvCopyPlusZeroKernel(float *out, const float *in, int64_t n) {
+    __nram__ float x[EvChunkPadded];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        int64_t off = 0;
+        int len = 0, lenp = 0;
+        EvChunkBounds(n, ch, &off, &len, &lenp);
+        __memcpy(x, in + off, len * sizeof(float), GDRAM2NRAM);
+        __bang_add_scalar(x, x, 0.0f, lenp);
+        __memcpy(out + off, x, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+// 广播反向的条件：a 与 out 同形状且连续；b 的最后一维没有被广播
+bool EvBinaryBwdBroadcastPlan(MluBinaryOp op, const MluBroadcastMeta &meta, int64_t numel_a, int64_t numel_b,
+                              EvReduceMeta *m) {
+    if (!EvIsArithmetic(op) || meta.ndim < 1 || meta.ndim > MLU_MAX_BROADCAST_DIMS || numel_a <= 0 || numel_b <= 0) {
+        return false;
+    }
+    const int last = meta.ndim - 1;
+    for (int d = 0; d < meta.ndim; ++d) {
+        // a 与 out 同形状且连续；b 的每一维要么是 1，要么与 out 相同（b 自身按 b_shape 连续）
+        if (meta.a_shape[d] <= 0 || meta.a_strides[d] != meta.out_strides[d]) {
+            return false;
+        }
+        if (meta.b_shape[d] != 1 && meta.b_shape[d] != meta.a_shape[d]) {
+            return false;
+        }
+    }
+    if (meta.b_shape[last] == 1) {
+        return false;
+    }
+    m->nfix = 0;
+    m->ncol = 0;
+    m->L = meta.a_shape[last];
+    m->collapsed = 1;
+    for (int d = 0; d < last; ++d) {
+        if (meta.b_shape[d] > 1) {
+            m->fix_div[m->nfix] = meta.b_strides[d];
+            m->fix_mod[m->nfix] = meta.b_shape[d];
+            m->fix_stride[m->nfix] = meta.out_strides[d];
+            ++m->nfix;
+        } else if (meta.a_shape[d] > 1) {
+            m->col_extent[m->ncol] = meta.a_shape[d];
+            m->col_stride[m->ncol] = meta.out_strides[d];
+            ++m->ncol;
+            m->collapsed *= meta.a_shape[d];
+        }
+    }
+    return m->collapsed > 1 && numel_a / m->collapsed == numel_b && numel_b % m->L == 0;
+}
+
+// ----------------------------- 扩展：一元前向（FP32/BF16/FP16）与 16 位算子 -----------------------------
+
+constexpr int64_t EvUnaryChunk = 8192;
+constexpr int EvUnaryAlign = 128;
+constexpr int EvUnaryPadded = EvUnaryChunk + EvUnaryAlign;
+
+__mlu_device__ void EvPassNan(float *dst, float *c, const float *x, float *t, float *q, int n) {
+    __bang_le(t, x, x, n);
+    __bang_float2int32_tz(reinterpret_cast<int32_t *>(t), t, n, 0);
+    __bang_neg(reinterpret_cast<int32_t *>(t), reinterpret_cast<int32_t *>(t), n);
+    __bang_band(reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(t), n);
+    __bang_bnot(reinterpret_cast<int32_t *>(t), reinterpret_cast<int32_t *>(t), n);
+    __bang_band(reinterpret_cast<int32_t *>(q), reinterpret_cast<const int32_t *>(x), reinterpret_cast<int32_t *>(t),
+                n);
+    __bang_bor(reinterpret_cast<int32_t *>(dst), reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(q), n);
+}
+
+__mlu_device__ void EvUnaryApplyF32(float *dst, float *x, float *a, float *c, float *t, float *p, float *q,
+                                    MluUnaryOp op, int n) {
+    switch (op) {
+    case MluUnaryOp::kNeg:
+        __bang_neg(dst, x, n);
+        return;
+    case MluUnaryOp::kReciprocal:
+        __bang_write_value(p, n, 1.0f);
+        __bang_div(dst, p, x, n);
+        return;
+    case MluUnaryOp::kRsqrt:
+        __bang_sqrt(t, x, n);
+        __bang_write_value(p, n, 1.0f);
+        __bang_div(dst, p, t, n);
+        return;
+    case MluUnaryOp::kExp:
+        __bang_maximum_scalar(c, x, EvExpLo, n);
+        __bang_minimum_scalar(c, c, EvExpCap, n);
+        EvExpVec(c, t, p, q, c, n);
+        __bang_ge_scalar(t, x, EvExpLo, n);
+        __bang_mul(c, c, t, n);
+        EvPassNan(dst, c, x, t, q, n);
+        return;
+    case MluUnaryOp::kSigmoid:
+        __bang_neg(a, x, n);
+        __bang_maximum_scalar(c, a, EvExpLo, n);
+        __bang_minimum_scalar(c, c, EvExpCap, n);
+        EvExpVec(c, t, p, q, c, n);
+        __bang_ge_scalar(t, a, EvExpLo, n);
+        __bang_mul(c, c, t, n);
+        __bang_add_scalar(c, c, 1.0f, n);
+        __bang_write_value(p, n, 1.0f);
+        __bang_div(c, p, c, n);
+        EvPassNan(dst, c, x, t, q, n);
+        return;
+    case MluUnaryOp::kTanh: {
+        // |x|，保留符号位并在末尾还原
+        __bang_band_scalar(reinterpret_cast<int32_t *>(a), reinterpret_cast<const int32_t *>(x), 0x7fffffff, n);
+        // 大值分支（|x| >= 0.25）：(1 - exp(-2|x|)) / (1 + exp(-2|x|))，|x| >= 10 自然饱和为 1.0f
+        __bang_minimum_scalar(c, a, 10.0f, n);
+        __bang_mul_scalar(c, c, -2.0f, n);
+        EvExpVec(c, t, p, q, c, n);
+        __bang_sub_scalar(t, 1.0f, c, n);
+        __bang_add_scalar(p, c, 1.0f, n);
+        __bang_div(c, t, p, n);
+        // 小值分支（|x| < 0.25）：9 阶奇数泰勒多项式，截断误差 < 2.1e-9
+        __bang_minimum_scalar(t, a, 0.25f, n);
+        __bang_mul(p, t, t, n);
+        __bang_mul_scalar(q, p, 2.1869488536155203e-2f, n);
+        __bang_add_scalar(q, q, -5.3968253968253971e-2f, n);
+        __bang_mul(q, q, p, n);
+        __bang_add_scalar(q, q, 1.3333333333333333e-1f, n);
+        __bang_mul(q, q, p, n);
+        __bang_add_scalar(q, q, -3.3333333333333333e-1f, n);
+        __bang_mul(q, q, p, n);
+        __bang_add_scalar(q, q, 1.0f, n);
+        __bang_mul(q, q, t, n);
+        // 按位选择 a < 0.25 ? q : c
+        __bang_lt_scalar(t, a, 0.25f, n);
+        __bang_float2int32_tz(reinterpret_cast<int32_t *>(t), t, n, 0);
+        __bang_neg(reinterpret_cast<int32_t *>(t), reinterpret_cast<int32_t *>(t), n);
+        __bang_band(reinterpret_cast<int32_t *>(q), reinterpret_cast<int32_t *>(q), reinterpret_cast<int32_t *>(t), n);
+        __bang_bnot(reinterpret_cast<int32_t *>(t), reinterpret_cast<int32_t *>(t), n);
+        __bang_band(reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(t), n);
+        __bang_bor(reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(q), n);
+        // 还原符号位并透传 NaN
+        __bang_band_scalar(reinterpret_cast<int32_t *>(t), reinterpret_cast<const int32_t *>(x),
+                           static_cast<int32_t>(0x80000000U), n);
+        __bang_bor(reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(c), reinterpret_cast<int32_t *>(t), n);
+        EvPassNan(dst, c, x, t, q, n);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+bool EvUnaryFwdSupported(MluUnaryOp op) {
+    return op == MluUnaryOp::kNeg || op == MluUnaryOp::kReciprocal || op == MluUnaryOp::kTanh
+        || op == MluUnaryOp::kRsqrt || op == MluUnaryOp::kExp || op == MluUnaryOp::kSigmoid;
+}
+
+__mlu_global__ void EvUnaryFwdF32Kernel(float *out, const float *in, MluUnaryOp op, int64_t n) {
+    __nram__ float x[EvUnaryPadded];
+    __nram__ float a[EvUnaryPadded];
+    __nram__ float c[EvUnaryPadded];
+    __nram__ float t[EvUnaryPadded];
+    __nram__ float p[EvUnaryPadded];
+    __nram__ float q[EvUnaryPadded];
+
+    const int64_t num_chunks = (n + EvUnaryChunk - 1) / EvUnaryChunk;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvUnaryChunk;
+        const int64_t rem = n - off;
+        const int len = rem < EvUnaryChunk ? static_cast<int>(rem) : static_cast<int>(EvUnaryChunk);
+        const int lenp = (len + EvUnaryAlign - 1) / EvUnaryAlign * EvUnaryAlign;
+        __memcpy(x, in + off, len * sizeof(float), GDRAM2NRAM);
+        EvUnaryApplyF32(c, x, a, c, t, p, q, op, lenp);
+        __memcpy(out + off, c, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+template <typename T> __mlu_global__ void EvUnaryFwd16Kernel(T *out, const T *in, MluUnaryOp op, int64_t n) {
+    __nram__ T raw[EvUnaryPadded];
+    __nram__ float x[EvUnaryPadded];
+    __nram__ float a[EvUnaryPadded];
+    __nram__ float c[EvUnaryPadded];
+    __nram__ float t[EvUnaryPadded];
+    __nram__ float p[EvUnaryPadded];
+    __nram__ float q[EvUnaryPadded];
+
+    const int64_t num_chunks = (n + EvUnaryChunk - 1) / EvUnaryChunk;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvUnaryChunk;
+        const int64_t rem = n - off;
+        const int len = rem < EvUnaryChunk ? static_cast<int>(rem) : static_cast<int>(EvUnaryChunk);
+        const int lenp = (len + EvUnaryAlign - 1) / EvUnaryAlign * EvUnaryAlign;
+        __memcpy(raw, in + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, raw, lenp);
+        EvUnaryApplyF32(c, x, a, c, t, p, q, op, lenp);
+        EvFromF32(raw, c, lenp);
+        __memcpy(out + off, raw, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <bool kIsMul, typename T> __mlu_global__ void EvScalar16Kernel(T *out, const T *in, float scalar, int64_t n) {
+    __nram__ T raw[EvChunkPadded16];
+    __nram__ float x[EvChunkPadded16];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < EvChunkElems ? static_cast<int>(rem) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign16 - 1) / EvVecAlign16 * EvVecAlign16;
+        __memcpy(raw, in + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, raw, lenp);
+        if constexpr (kIsMul) {
+            __bang_mul_scalar(x, x, scalar, lenp);
+        } else {
+            __bang_add_scalar(x, x, scalar, lenp);
+        }
+        EvFromF32(raw, x, lenp);
+        __memcpy(out + off, raw, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+__mlu_global__ void EvScalarBwd16Kernel(T *grad_in, const T *grad_out, float scalar, int64_t n, bool is_mul) {
+    __nram__ T raw[EvChunkPadded16];
+    __nram__ float x[EvChunkPadded16];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < EvChunkElems ? static_cast<int>(rem) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign16 - 1) / EvVecAlign16 * EvVecAlign16;
+        __memcpy(raw, grad_out + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, raw, lenp);
+        if (is_mul) {
+            __bang_mul_scalar(x, x, scalar, lenp);
+        }
+        EvFromF32(raw, x, lenp);
+        __memcpy(grad_in + off, raw, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+__mlu_global__ void EvUnaryBwd16Kernel(T *grad_in, const T *grad_out, const T *aux, MluUnaryOp op, int64_t n) {
+    __nram__ T raw_g[EvChunkPadded16];
+    __nram__ T raw_a[EvChunkPadded16];
+    __nram__ float x[EvChunkPadded16];
+    __nram__ float y[EvChunkPadded16];
+    __nram__ float t[EvChunkPadded16];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < EvChunkElems ? static_cast<int>(rem) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign16 - 1) / EvVecAlign16 * EvVecAlign16;
+        __memcpy(raw_g, grad_out + off, len * sizeof(T), GDRAM2NRAM);
+        __memcpy(raw_a, aux + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, raw_g, lenp);
+        EvToF32(y, raw_a, lenp);
+        switch (op) {
+        case MluUnaryOp::kNeg:
+            __bang_neg(x, x, lenp);
+            break;
+        case MluUnaryOp::kExp:
+            __bang_mul(x, x, y, lenp);
+            break;
+        case MluUnaryOp::kTanh:
+            __bang_mul(t, y, y, lenp);
+            __bang_sub_scalar(t, 1.0f, t, lenp);
+            __bang_mul(x, x, t, lenp);
+            break;
+        case MluUnaryOp::kReciprocal:
+            __bang_neg(t, x, lenp);
+            __bang_mul(y, y, y, lenp);
+            __bang_div(x, t, y, lenp);
+            break;
+        default:
+            break;
+        }
+        EvFromF32(raw_g, x, lenp);
+        __memcpy(grad_in + off, raw_g, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T> __mlu_global__ void EvPow3_16Kernel(T *out, const T *in, int64_t n) {
+    __nram__ T raw[EvChunkPadded16];
+    __nram__ float x[EvChunkPadded16];
+    __nram__ float t[EvChunkPadded16];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < EvChunkElems ? static_cast<int>(rem) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign16 - 1) / EvVecAlign16 * EvVecAlign16;
+        __memcpy(raw, in + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, raw, lenp);
+        __bang_mul(t, x, x, lenp);
+        __bang_mul(x, t, x, lenp);
+        EvFromF32(raw, x, lenp);
+        __memcpy(out + off, raw, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+__mlu_global__ void EvPow3Bwd16Kernel(T *grad_in, const T *grad_out, const T *in, float exponent, int64_t n) {
+    __nram__ T raw_g[EvChunkPadded16];
+    __nram__ T raw_x[EvChunkPadded16];
+    __nram__ float x[EvChunkPadded16];
+    __nram__ float y[EvChunkPadded16];
+    __nram__ float t[EvChunkPadded16];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < EvChunkElems ? static_cast<int>(rem) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign16 - 1) / EvVecAlign16 * EvVecAlign16;
+        __memcpy(raw_g, grad_out + off, len * sizeof(T), GDRAM2NRAM);
+        __memcpy(raw_x, in + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, raw_g, lenp);
+        EvToF32(y, raw_x, lenp);
+        __bang_mul(t, y, y, lenp);
+        __bang_mul_scalar(x, x, exponent, lenp);
+        __bang_mul(x, x, t, lenp);
+        EvFromF32(raw_g, x, lenp);
+        __memcpy(grad_in + off, raw_g, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+__mlu_global__ void EvBinaryBwd16Kernel(T *grad_a, T *grad_b, const T *grad_out, const T *a, const T *b, MluBinaryOp op,
+                                        int64_t n) {
+    __nram__ T raw[EvUnaryPadded];
+    __nram__ float x[EvUnaryPadded];
+    __nram__ float y[EvUnaryPadded];
+    __nram__ float z[EvUnaryPadded];
+    __nram__ float t[EvUnaryPadded];
+
+    const int64_t num_chunks = (n + EvUnaryChunk - 1) / EvUnaryChunk;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvUnaryChunk;
+        const int64_t rem = n - off;
+        const int len = rem < EvUnaryChunk ? static_cast<int>(rem) : static_cast<int>(EvUnaryChunk);
+        const int lenp = (len + EvUnaryAlign - 1) / EvUnaryAlign * EvUnaryAlign;
+        const int bytes = len * sizeof(T);
+        __memcpy(raw, grad_out + off, bytes, GDRAM2NRAM);
+        EvToF32(x, raw, lenp);
+        __memcpy(raw, a + off, bytes, GDRAM2NRAM);
+        EvToF32(y, raw, lenp);
+        __memcpy(raw, b + off, bytes, GDRAM2NRAM);
+        EvToF32(z, raw, lenp);
+        switch (op) {
+        case MluBinaryOp::kAdd:
+            EvFromF32(raw, x, lenp);
+            __memcpy(grad_a + off, raw, bytes, NRAM2GDRAM);
+            __memcpy(grad_b + off, raw, bytes, NRAM2GDRAM);
+            break;
+        case MluBinaryOp::kSub:
+            EvFromF32(raw, x, lenp);
+            __memcpy(grad_a + off, raw, bytes, NRAM2GDRAM);
+            __bang_neg(t, x, lenp);
+            EvFromF32(raw, t, lenp);
+            __memcpy(grad_b + off, raw, bytes, NRAM2GDRAM);
+            break;
+        case MluBinaryOp::kMul:
+            __bang_mul(t, x, z, lenp);
+            __bang_mul(x, x, y, lenp);
+            EvFromF32(raw, t, lenp);
+            __memcpy(grad_a + off, raw, bytes, NRAM2GDRAM);
+            EvFromF32(raw, x, lenp);
+            __memcpy(grad_b + off, raw, bytes, NRAM2GDRAM);
+            break;
+        case MluBinaryOp::kDiv:
+            __bang_neg(t, x, lenp);
+            __bang_mul(t, t, y, lenp);
+            __bang_mul(y, z, z, lenp);
+            __bang_div(t, t, y, lenp);
+            __bang_div(x, x, z, lenp);
+            EvFromF32(raw, x, lenp);
+            __memcpy(grad_a + off, raw, bytes, NRAM2GDRAM);
+            EvFromF32(raw, t, lenp);
+            __memcpy(grad_b + off, raw, bytes, NRAM2GDRAM);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+template <bool kNeedsAB, typename T>
+__mlu_global__ void EvBinaryBwdReduce16Kernel(T *grad_b, const T *g, const T *a, const T *b, MluBinaryOp op,
+                                              EvReduceMeta m, int64_t num_items) {
+    __nram__ T raw[EvUnaryPadded];
+    __nram__ float x[EvUnaryPadded];
+    __nram__ float y[EvUnaryPadded];
+    __nram__ float z[EvUnaryPadded];
+    __nram__ float acc[EvUnaryPadded];
+
+    const int64_t chunks = (m.L + EvUnaryChunk - 1) / EvUnaryChunk;
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t q = w / chunks;
+        const int64_t off = (w % chunks) * EvUnaryChunk;
+        const int64_t rem = m.L - off;
+        const int len = rem < EvUnaryChunk ? static_cast<int>(rem) : static_cast<int>(EvUnaryChunk);
+        const int lenp = (len + EvUnaryAlign - 1) / EvUnaryAlign * EvUnaryAlign;
+
+        int64_t base = 0;
+        for (int d = 0; d < m.nfix; ++d) {
+            const int64_t coord = ((q * m.L) / m.fix_div[d]) % m.fix_mod[d];
+            base += coord * m.fix_stride[d];
+        }
+        if constexpr (kNeedsAB) {
+            __memcpy(raw, b + q * m.L + off, len * sizeof(T), GDRAM2NRAM);
+            EvToF32(z, raw, lenp);
+        }
+        int64_t coord[MLU_MAX_BROADCAST_DIMS];
+        for (int d = 0; d < MLU_MAX_BROADCAST_DIMS; ++d) { coord[d] = 0; }
+        for (int64_t j = 0; j < m.collapsed; ++j) {
+            int64_t row = base;
+            for (int d = 0; d < m.ncol; ++d) { row += coord[d] * m.col_stride[d]; }
+            __memcpy(raw, g + row + off, len * sizeof(T), GDRAM2NRAM);
+            EvToF32(x, raw, lenp);
+            if constexpr (kNeedsAB) {
+                __memcpy(raw, a + row + off, len * sizeof(T), GDRAM2NRAM);
+                EvToF32(y, raw, lenp);
+                if (op == MluBinaryOp::kMul) {
+                    __bang_mul(x, x, y, lenp);
+                } else {
+                    __bang_neg(x, x, lenp);
+                    __bang_mul(x, x, y, lenp);
+                    __bang_mul(y, z, z, lenp);
+                    __bang_div(x, x, y, lenp);
+                }
+            } else if (op == MluBinaryOp::kSub) {
+                __bang_neg(x, x, lenp);
+            }
+            if (j == 0) {
+                __bang_add_scalar(acc, x, 0.0f, lenp);
+            } else {
+                __bang_add(acc, acc, x, lenp);
+            }
+            for (int d = m.ncol - 1; d >= 0; --d) {
+                if (++coord[d] < m.col_extent[d]) {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+        EvFromF32(raw, acc, lenp);
+        __memcpy(grad_b + q * m.L + off, raw, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T> __mlu_global__ void EvCopyPlusZero16Kernel(T *out, const T *in, int64_t n) {
+    __nram__ T raw[EvChunkPadded16];
+    __nram__ float x[EvChunkPadded16];
+
+    const int64_t num_chunks = (n + EvChunkElems - 1) / EvChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * EvChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < EvChunkElems ? static_cast<int>(rem) : static_cast<int>(EvChunkElems);
+        const int lenp = (len + EvVecAlign16 - 1) / EvVecAlign16 * EvVecAlign16;
+        __memcpy(raw, in + off, len * sizeof(T), GDRAM2NRAM);
+        EvToF32(x, raw, lenp);
+        __bang_add_scalar(x, x, 0.0f, lenp);
+        EvFromF32(raw, x, lenp);
+        __memcpy(out + off, raw, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+bool EvBinaryBwd16Impl(void *grad_a, void *grad_b, const void *grad_out, const void *a, const void *b, MluBinaryOp op,
+                       MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b, int64_t numel_out, MluScalarType type,
+                       cnrtQueue_t queue) {
+    auto *ga = static_cast<T *>(grad_a);
+    auto *gb = static_cast<T *>(grad_b);
+    auto *go = static_cast<const T *>(grad_out);
+    auto *pa = static_cast<const T *>(a);
+    auto *pb = static_cast<const T *>(b);
+    if (EvBinaryBwdPlan(op, meta, numel_out)) {
+        EvBinaryBwd16Kernel<T><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(ga, gb, go, pa, pb, op, numel_out);
+        return true;
+    }
+    EvReduceMeta m{};
+    if (!EvBinaryBwdBroadcastPlan(op, meta, numel_a, numel_b, &m) || numel_a != numel_out) {
+        return false;
+    }
+    if (op == MluBinaryOp::kAdd || op == MluBinaryOp::kSub) {
+        if (numel_out > 0) {
+            EvCopyPlusZero16Kernel<T><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(ga, go, numel_out);
+        }
+    } else {
+        if (!infini_train::kernels::mlu::BinaryForwardVecLaunch16(grad_a, grad_out, b, op, meta, numel_out, type,
+                                                                  queue)) {
+            return false;
+        }
+        if (numel_out > 0) {
+            EvCopyPlusZero16Kernel<T><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(ga, ga, numel_out);
+        }
+    }
+    const int64_t chunks = (m.L + EvUnaryChunk - 1) / EvUnaryChunk;
+    const int64_t num_items = (numel_b / m.L) * chunks;
+    if (num_items > 0) {
+        if (op == MluBinaryOp::kAdd || op == MluBinaryOp::kSub) {
+            EvBinaryBwdReduce16Kernel<false, T>
+                <<<EvGrid(), cnrtFuncTypeBlock, queue>>>(gb, go, nullptr, nullptr, op, m, num_items);
+        } else {
+            EvBinaryBwdReduce16Kernel<true, T>
+                <<<EvGrid(), cnrtFuncTypeBlock, queue>>>(gb, go, pa, pb, op, m, num_items);
+        }
+    }
+    return true;
+}
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+// float32 二元前向的向量化路径。满足布局条件时发射并返回 true；否则不发射、返回 false，由调用方走标量 kernel。
+bool BinaryForwardVecLaunchF32(void *out, const void *a, const void *b, MluBinaryOp op, MluBroadcastMeta meta,
+                               int64_t num_elements, cnrtQueue_t queue) {
+    int64_t inner = 0;
+    int outer_ndim = 0;
+    bool scalar_b = false;
+    if (!EvBinaryPlan(op, meta, num_elements, &inner, &outer_ndim, &scalar_b)) {
+        return false;
+    }
+    const int64_t chunks_per_seg = (inner + EvChunkElems - 1) / EvChunkElems;
+    const int64_t num_items = (num_elements / inner) * chunks_per_seg;
+    if (scalar_b) {
+        EvBinaryKernel<true><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<float *>(out), static_cast<const float *>(a), static_cast<const float *>(b), op, meta,
+            outer_ndim, inner, chunks_per_seg, num_items);
+    } else {
+        EvBinaryKernel<false><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<float *>(out), static_cast<const float *>(a), static_cast<const float *>(b), op, meta,
+            outer_ndim, inner, chunks_per_seg, num_items);
+    }
+    return true;
+}
+
+// bf16 / fp16 二元前向的向量化路径；布局条件同 BinaryForwardVecLaunchF32，type 只接受 kBF16 / kF16。
+// 满足条件时发射并返回 true；否则不发射、返回 false，由调用方走标量 kernel。
+bool BinaryForwardVecLaunch16(void *out, const void *a, const void *b, MluBinaryOp op, MluBroadcastMeta meta,
+                              int64_t num_elements, MluScalarType type, cnrtQueue_t queue) {
+    int64_t inner = 0;
+    int outer_ndim = 0;
+    bool scalar_b = false;
+    if ((type != MluScalarType::kBF16 && type != MluScalarType::kF16)
+        || !EvBinaryPlan(op, meta, num_elements, &inner, &outer_ndim, &scalar_b)) {
+        return false;
+    }
+    const int64_t chunks_per_seg = (inner + EvChunkElems - 1) / EvChunkElems;
+    const int64_t num_items = (num_elements / inner) * chunks_per_seg;
+    if (type == MluScalarType::kBF16) {
+        EvBinary16Dispatch<bfloat16_t>(out, a, b, op, meta, scalar_b, outer_ndim, inner, chunks_per_seg, num_items,
+                                       queue);
+    } else {
+        EvBinary16Dispatch<half>(out, a, b, op, meta, scalar_b, outer_ndim, inner, chunks_per_seg, num_items, queue);
+    }
+    return true;
+}
+
+// float32 Exp 前向的向量化路径；op 不是 Exp 时不发射、返回 false
+bool ExpForwardVecLaunchF32(void *out, const void *in, MluUnaryOp op, int64_t num_elements, cnrtQueue_t queue) {
+    if (op != MluUnaryOp::kExp) {
+        return false;
+    }
+    if (num_elements > 0) {
+        EvExpKernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(out), static_cast<const float *>(in),
+                                                            num_elements);
+    }
+    return true;
+}
+
+// float32 一元反向的向量化路径，只覆盖 Neg / Exp / Tanh / Reciprocal（其余算子的反向含超越函数，仍走标量）
+bool UnaryBackwardVecLaunchF32(void *grad_in, const void *grad_out, const void *aux, MluUnaryOp op,
+                               int64_t num_elements, cnrtQueue_t queue) {
+    if (!EvUnaryBwdSupported(op)) {
+        return false;
+    }
+    if (num_elements > 0) {
+        EvUnaryBwdKernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(grad_in),
+                                                                 static_cast<const float *>(grad_out),
+                                                                 static_cast<const float *>(aux), op, num_elements);
+    }
+    return true;
+}
+
+// float32 x^3 前反向的向量化路径（NewGELU 固定用到）；其它指数仍走标量 powf
+bool PowForwardVecLaunchF32(void *out, const void *in, float exponent, bool scalar_is_base, int64_t num_elements,
+                            cnrtQueue_t queue) {
+    if (scalar_is_base || exponent != 3.0f) {
+        return false;
+    }
+    if (num_elements > 0) {
+        EvPow3Kernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(out), static_cast<const float *>(in),
+                                                             num_elements);
+    }
+    return true;
+}
+
+bool PowBackwardVecLaunchF32(void *grad_in, const void *grad_out, const void *in, float exponent, bool scalar_is_base,
+                             int64_t num_elements, cnrtQueue_t queue) {
+    if (scalar_is_base || exponent != 3.0f) {
+        return false;
+    }
+    if (num_elements > 0) {
+        EvPow3BwdKernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(grad_in),
+                                                                static_cast<const float *>(grad_out),
+                                                                static_cast<const float *>(in), exponent, num_elements);
+    }
+    return true;
+}
+
+// float32 标量 Add / Mul 及其反向的向量化路径；其它 op 不发射、返回 false
+bool ScalarForwardVecLaunchF32(void *out, const void *in, float scalar, MluBinaryOp op, int64_t num_elements,
+                               cnrtQueue_t queue) {
+    if (op != MluBinaryOp::kAdd && op != MluBinaryOp::kMul) {
+        return false;
+    }
+    if (num_elements > 0) {
+        if (op == MluBinaryOp::kMul) {
+            EvScalarKernel<true><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<float *>(out), static_cast<const float *>(in), scalar, num_elements);
+        } else {
+            EvScalarKernel<false><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<float *>(out), static_cast<const float *>(in), scalar, num_elements);
+        }
+    }
+    return true;
+}
+
+bool ScalarBackwardVecLaunchF32(void *grad_in, const void *grad_output, float scalar, MluBinaryOp op,
+                                int64_t num_elements, cnrtQueue_t queue) {
+    if (op != MluBinaryOp::kAdd && op != MluBinaryOp::kMul) {
+        return false;
+    }
+    if (num_elements > 0) {
+        EvScalarBwdKernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(grad_in),
+                                                                  static_cast<const float *>(grad_output), scalar,
+                                                                  num_elements, op == MluBinaryOp::kMul);
+    }
+    return true;
+}
+
+// float32 二元反向的向量化路径：无广播，或 b 沿前面的维广播（如 bias）。
+// 满足布局条件时发射并返回 true；否则不发射、返回 false。
+bool BinaryBackwardVecLaunchF32(void *grad_a, void *grad_b, const void *grad_out, const void *a, const void *b,
+                                MluBinaryOp op, MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b,
+                                int64_t numel_out, cnrtQueue_t queue) {
+    if (EvBinaryBwdPlan(op, meta, numel_out)) {
+        EvBinaryBwdKernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<float *>(grad_a), static_cast<float *>(grad_b), static_cast<const float *>(grad_out),
+            static_cast<const float *>(a), static_cast<const float *>(b), op, numel_out);
+        return true;
+    }
+    EvReduceMeta m{};
+    if (!EvBinaryBwdBroadcastPlan(op, meta, numel_a, numel_b, &m) || numel_a != numel_out) {
+        return false;
+    }
+    const float *g = static_cast<const float *>(grad_out);
+    const float *bp = static_cast<const float *>(b);
+    if (op == MluBinaryOp::kAdd || op == MluBinaryOp::kSub) {
+        if (numel_out > 0) {
+            EvCopyPlusZeroKernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(grad_a), g, numel_out);
+        }
+    } else {
+        if (!BinaryForwardVecLaunchF32(grad_a, grad_out, bp, op, meta, numel_out, queue)) {
+            return false;
+        }
+        // 同样是 0.0f + term：标量版会把乘积 / 商的 -0 变成 +0
+        if (numel_out > 0) {
+            EvCopyPlusZeroKernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(grad_a),
+                                                                         static_cast<const float *>(grad_a), numel_out);
+        }
+    }
+    const int64_t chunks = (m.L + EvChunkElems - 1) / EvChunkElems;
+    const int64_t num_items = (numel_b / m.L) * chunks;
+    if (num_items > 0) {
+        if (op == MluBinaryOp::kAdd || op == MluBinaryOp::kSub) {
+            EvBinaryBwdReduceKernel<false><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(grad_b), g,
+                                                                                   nullptr, nullptr, op, m, num_items);
+        } else {
+            EvBinaryBwdReduceKernel<true><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<float *>(grad_b), g, static_cast<const float *>(a), bp, op, m, num_items);
+        }
+    }
+    return true;
+}
+
+bool UnaryForwardVecLaunch(void *out, const void *in, MluUnaryOp op, MluScalarType type, int64_t num_elements,
+                           cnrtQueue_t queue) {
+    if (!EvUnaryFwdSupported(op)) {
+        return false;
+    }
+    if (num_elements <= 0) {
+        return num_elements == 0;
+    }
+    switch (type) {
+    case MluScalarType::kF32:
+        if (op == MluUnaryOp::kExp) {
+            EvExpKernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<float *>(out),
+                                                                static_cast<const float *>(in), num_elements);
+        } else {
+            EvUnaryFwdF32Kernel<<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<float *>(out), static_cast<const float *>(in), op, num_elements);
+        }
+        return true;
+    case MluScalarType::kBF16:
+        EvUnaryFwd16Kernel<bfloat16_t><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<bfloat16_t *>(out), static_cast<const bfloat16_t *>(in), op, num_elements);
+        return true;
+    case MluScalarType::kF16:
+        EvUnaryFwd16Kernel<half><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<half *>(out), static_cast<const half *>(in), op, num_elements);
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool UnaryBackwardVecLaunch16(void *grad_in, const void *grad_out, const void *aux, MluUnaryOp op, MluScalarType type,
+                              int64_t num_elements, cnrtQueue_t queue) {
+    if (!EvUnaryBwdSupported(op) || (type != MluScalarType::kBF16 && type != MluScalarType::kF16)) {
+        return false;
+    }
+    if (num_elements > 0) {
+        if (type == MluScalarType::kBF16) {
+            EvUnaryBwd16Kernel<bfloat16_t><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<bfloat16_t *>(grad_in), static_cast<const bfloat16_t *>(grad_out),
+                static_cast<const bfloat16_t *>(aux), op, num_elements);
+        } else {
+            EvUnaryBwd16Kernel<half><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<half *>(grad_in), static_cast<const half *>(grad_out), static_cast<const half *>(aux), op,
+                num_elements);
+        }
+    }
+    return true;
+}
+
+bool PowForwardVecLaunch16(void *out, const void *in, float exponent, bool scalar_is_base, MluScalarType type,
+                           int64_t num_elements, cnrtQueue_t queue) {
+    if (scalar_is_base || exponent != 3.0f || (type != MluScalarType::kBF16 && type != MluScalarType::kF16)) {
+        return false;
+    }
+    if (num_elements > 0) {
+        if (type == MluScalarType::kBF16) {
+            EvPow3_16Kernel<bfloat16_t><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<bfloat16_t *>(out), static_cast<const bfloat16_t *>(in), num_elements);
+        } else {
+            EvPow3_16Kernel<half><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<half *>(out),
+                                                                          static_cast<const half *>(in), num_elements);
+        }
+    }
+    return true;
+}
+
+bool PowBackwardVecLaunch16(void *grad_in, const void *grad_out, const void *in, float exponent, bool scalar_is_base,
+                            MluScalarType type, int64_t num_elements, cnrtQueue_t queue) {
+    if (scalar_is_base || exponent != 3.0f || (type != MluScalarType::kBF16 && type != MluScalarType::kF16)) {
+        return false;
+    }
+    if (num_elements > 0) {
+        if (type == MluScalarType::kBF16) {
+            EvPow3Bwd16Kernel<bfloat16_t><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<bfloat16_t *>(grad_in), static_cast<const bfloat16_t *>(grad_out),
+                static_cast<const bfloat16_t *>(in), exponent, num_elements);
+        } else {
+            EvPow3Bwd16Kernel<half><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<half *>(grad_in), static_cast<const half *>(grad_out), static_cast<const half *>(in),
+                exponent, num_elements);
+        }
+    }
+    return true;
+}
+
+bool ScalarForwardVecLaunch16(void *out, const void *in, float scalar, MluBinaryOp op, MluScalarType type,
+                              int64_t num_elements, cnrtQueue_t queue) {
+    if ((op != MluBinaryOp::kAdd && op != MluBinaryOp::kMul)
+        || (type != MluScalarType::kBF16 && type != MluScalarType::kF16)) {
+        return false;
+    }
+    if (num_elements > 0) {
+        if (type == MluScalarType::kBF16) {
+            if (op == MluBinaryOp::kMul) {
+                EvScalar16Kernel<true, bfloat16_t><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                    static_cast<bfloat16_t *>(out), static_cast<const bfloat16_t *>(in), scalar, num_elements);
+            } else {
+                EvScalar16Kernel<false, bfloat16_t><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                    static_cast<bfloat16_t *>(out), static_cast<const bfloat16_t *>(in), scalar, num_elements);
+            }
+        } else {
+            if (op == MluBinaryOp::kMul) {
+                EvScalar16Kernel<true, half><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                    static_cast<half *>(out), static_cast<const half *>(in), scalar, num_elements);
+            } else {
+                EvScalar16Kernel<false, half><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                    static_cast<half *>(out), static_cast<const half *>(in), scalar, num_elements);
+            }
+        }
+    }
+    return true;
+}
+
+bool ScalarBackwardVecLaunch16(void *grad_in, const void *grad_output, float scalar, MluBinaryOp op, MluScalarType type,
+                               int64_t num_elements, cnrtQueue_t queue) {
+    if ((op != MluBinaryOp::kAdd && op != MluBinaryOp::kMul)
+        || (type != MluScalarType::kBF16 && type != MluScalarType::kF16)) {
+        return false;
+    }
+    if (num_elements > 0) {
+        if (type == MluScalarType::kBF16) {
+            EvScalarBwd16Kernel<bfloat16_t><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<bfloat16_t *>(grad_in), static_cast<const bfloat16_t *>(grad_output), scalar, num_elements,
+                op == MluBinaryOp::kMul);
+        } else {
+            EvScalarBwd16Kernel<half><<<EvGrid(), cnrtFuncTypeBlock, queue>>>(
+                static_cast<half *>(grad_in), static_cast<const half *>(grad_output), scalar, num_elements,
+                op == MluBinaryOp::kMul);
+        }
+    }
+    return true;
+}
+
+bool BinaryBackwardVecLaunch16(void *grad_a, void *grad_b, const void *grad_output, const void *a, const void *b,
+                               MluBinaryOp op, MluBroadcastMeta meta, int64_t numel_a, int64_t numel_b,
+                               int64_t numel_out, MluScalarType type, cnrtQueue_t queue) {
+    if (type == MluScalarType::kBF16) {
+        return EvBinaryBwd16Impl<bfloat16_t>(grad_a, grad_b, grad_output, a, b, op, meta, numel_a, numel_b, numel_out,
+                                             type, queue);
+    }
+    if (type == MluScalarType::kF16) {
+        return EvBinaryBwd16Impl<half>(grad_a, grad_b, grad_output, a, b, op, meta, numel_a, numel_b, numel_out, type,
+                                       queue);
+    }
+    return false;
+}
+
+} // namespace infini_train::kernels::mlu

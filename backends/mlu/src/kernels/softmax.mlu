@@ -4,9 +4,11 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
 using infini_train::kernels::mlu::MluScalarType;
 
 constexpr uint32_t kDefaultTaskCount = 4;
@@ -103,11 +105,18 @@ namespace infini_train::kernels::mlu {
 
 void SoftmaxForwardLaunch(void *output, const void *input, int64_t outer_size, int64_t axis_size, int64_t inner_size,
                           MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled() && SoftmaxForwardVecLaunch(output, input, outer_size, axis_size, inner_size, type, queue)) {
+        return;
+    }
     MLU_SM_FLOAT_SWITCH(SoftmaxForwardTyped, output, input, outer_size, axis_size, inner_size, queue)
 }
 
 void SoftmaxBackwardLaunch(void *grad_input, const void *grad_output, const void *output, int64_t outer_size,
                            int64_t axis_size, int64_t inner_size, MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && SoftmaxBackwardVecLaunch(grad_input, grad_output, output, outer_size, axis_size, inner_size, type, queue)) {
+        return;
+    }
     MLU_SM_FLOAT_SWITCH(SoftmaxBackwardTyped, grad_input, grad_output, output, outer_size, axis_size, inner_size, queue)
 }
 

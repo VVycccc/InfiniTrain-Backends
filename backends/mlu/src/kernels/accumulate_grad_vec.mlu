@@ -1,0 +1,226 @@
+// AccumulateGrad / AdamAccumulateGrad 的向量化路径（FP32 / BF16 / FP16）。纯 BANG C，不含框架头。
+// 分发在 accumulate_grad.mlu；开关见 mlu_fast_path.h。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_fast_path.h"
+
+namespace {
+using infini_train::kernels::mlu::MluScalarType;
+
+constexpr int64_t AgChunkElems = 16384;
+constexpr int AgVecAlign = 128;
+constexpr int AgChunkPadded = AgChunkElems + AgVecAlign;
+
+constexpr int64_t AgAdamChunkElems = 8192;
+constexpr int AgAdamChunkPadded = AgAdamChunkElems + AgVecAlign;
+
+cnrtDim3_t AgGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+inline __mlu_device__ void AgToF32(float *dst, const bfloat16_t *src, int n) { __bang_bfloat162float(dst, src, n); }
+inline __mlu_device__ void AgToF32(float *dst, const half *src, int n) { __bang_half2float(dst, src, n); }
+inline __mlu_device__ void AgFromF32(bfloat16_t *dst, const float *src, int n) { __bang_float2bfloat16(dst, src, n); }
+inline __mlu_device__ void AgFromF32(half *dst, const float *src, int n) { __bang_float2half(dst, src, n); }
+
+__mlu_global__ void AgAccumF32Kernel(const float *grad_ptr, float rate, float *tensor_ptr, int64_t n) {
+    __nram__ float g[AgChunkPadded];
+    __nram__ float t[AgChunkPadded];
+
+    const int64_t num_chunks = (n + AgChunkElems - 1) / AgChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * AgChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < AgChunkElems ? static_cast<int>(rem) : static_cast<int>(AgChunkElems);
+        const int lenp = (len + AgVecAlign - 1) / AgVecAlign * AgVecAlign;
+        __memcpy(g, grad_ptr + off, len * sizeof(float), GDRAM2NRAM);
+        __memcpy(t, tensor_ptr + off, len * sizeof(float), GDRAM2NRAM);
+        __bang_mul_scalar(g, g, rate, lenp);
+        __bang_add(t, t, g, lenp);
+        __memcpy(tensor_ptr + off, t, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+template <typename T> __mlu_global__ void AgAccum16Kernel(const T *grad_ptr, float rate, T *tensor_ptr, int64_t n) {
+    __nram__ T raw_g[AgChunkPadded];
+    __nram__ T raw_t[AgChunkPadded];
+    __nram__ float g[AgChunkPadded];
+    __nram__ float t[AgChunkPadded];
+
+    const int64_t num_chunks = (n + AgChunkElems - 1) / AgChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * AgChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < AgChunkElems ? static_cast<int>(rem) : static_cast<int>(AgChunkElems);
+        const int lenp = (len + AgVecAlign - 1) / AgVecAlign * AgVecAlign;
+        __memcpy(raw_g, grad_ptr + off, len * sizeof(T), GDRAM2NRAM);
+        __memcpy(raw_t, tensor_ptr + off, len * sizeof(T), GDRAM2NRAM);
+        AgToF32(g, raw_g, lenp);
+        AgToF32(t, raw_t, lenp);
+        __bang_mul_scalar(g, g, rate, lenp);
+        __bang_add(t, t, g, lenp);
+        AgFromF32(raw_t, t, lenp);
+        __memcpy(tensor_ptr + off, raw_t, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+__mlu_device__ void AgAdamStepF32(float *p, float *m, float *v, const float *g, float *tmp, float lr, float beta1,
+                                  float beta2, float eps, float bc_m, float bc_v, int lenp) {
+    __bang_mul_scalar(m, m, beta1, lenp);
+    __bang_mul_scalar(tmp, g, 1.0f - beta1, lenp);
+    __bang_add(m, m, tmp, lenp);
+
+    __bang_mul_scalar(v, v, beta2, lenp);
+    __bang_mul_scalar(tmp, g, 1.0f - beta2, lenp);
+    __bang_mul(tmp, tmp, g, lenp);
+    __bang_add(v, v, tmp, lenp);
+
+    // 写回 m/v 后复用 tmp/g 算 param 更新；这里先只更新 m/v，由调用方先存盘再算 param
+    (void)p;
+    (void)lr;
+    (void)eps;
+    (void)bc_m;
+    (void)bc_v;
+}
+
+__mlu_device__ void AgAdamUpdateParamF32(float *p, float *m, float *v, float *tmp, float lr, float eps, float bc_m,
+                                         float bc_v, int lenp) {
+    __bang_div(m, m, bc_m, lenp);
+    __bang_div(v, v, bc_v, lenp);
+    __bang_sqrt(v, v, lenp);
+    __bang_add_scalar(v, v, eps, lenp);
+    __bang_mul_scalar(m, m, lr, lenp);
+    __bang_div(tmp, m, v, lenp);
+    __bang_sub(p, p, tmp, lenp);
+}
+
+__mlu_global__ void AgAdamF32Kernel(const float *grad_data, float *param_data, int64_t n, float *m_data, float *v_data,
+                                    float lr, float beta1, float beta2, float eps, float bc_m, float bc_v) {
+    __nram__ float g[AgAdamChunkPadded];
+    __nram__ float p[AgAdamChunkPadded];
+    __nram__ float m[AgAdamChunkPadded];
+    __nram__ float v[AgAdamChunkPadded];
+    __nram__ float tmp[AgAdamChunkPadded];
+
+    const int64_t num_chunks = (n + AgAdamChunkElems - 1) / AgAdamChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * AgAdamChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < AgAdamChunkElems ? static_cast<int>(rem) : static_cast<int>(AgAdamChunkElems);
+        const int lenp = (len + AgVecAlign - 1) / AgVecAlign * AgVecAlign;
+        const int bytes = len * sizeof(float);
+        __memcpy(g, grad_data + off, bytes, GDRAM2NRAM);
+        __memcpy(m, m_data + off, bytes, GDRAM2NRAM);
+        __memcpy(v, v_data + off, bytes, GDRAM2NRAM);
+        __memcpy(p, param_data + off, bytes, GDRAM2NRAM);
+        AgAdamStepF32(p, m, v, g, tmp, lr, beta1, beta2, eps, bc_m, bc_v, lenp);
+        __memcpy(m_data + off, m, bytes, NRAM2GDRAM);
+        __memcpy(v_data + off, v, bytes, NRAM2GDRAM);
+        AgAdamUpdateParamF32(p, m, v, tmp, lr, eps, bc_m, bc_v, lenp);
+        __memcpy(param_data + off, p, bytes, NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+__mlu_global__ void AgAdam16Kernel(const T *grad_data, T *param_data, int64_t n, T *m_data, T *v_data, float lr,
+                                   float beta1, float beta2, float eps, float bc_m, float bc_v) {
+    __nram__ T raw[AgAdamChunkPadded];
+    __nram__ float g[AgAdamChunkPadded];
+    __nram__ float p[AgAdamChunkPadded];
+    __nram__ float m[AgAdamChunkPadded];
+    __nram__ float v[AgAdamChunkPadded];
+    __nram__ float tmp[AgAdamChunkPadded];
+
+    const int64_t num_chunks = (n + AgAdamChunkElems - 1) / AgAdamChunkElems;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * AgAdamChunkElems;
+        const int64_t rem = n - off;
+        const int len = rem < AgAdamChunkElems ? static_cast<int>(rem) : static_cast<int>(AgAdamChunkElems);
+        const int lenp = (len + AgVecAlign - 1) / AgVecAlign * AgVecAlign;
+        const int bytes = len * sizeof(T);
+        __memcpy(raw, grad_data + off, bytes, GDRAM2NRAM);
+        AgToF32(g, raw, lenp);
+        __memcpy(raw, m_data + off, bytes, GDRAM2NRAM);
+        AgToF32(m, raw, lenp);
+        __memcpy(raw, v_data + off, bytes, GDRAM2NRAM);
+        AgToF32(v, raw, lenp);
+        __memcpy(raw, param_data + off, bytes, GDRAM2NRAM);
+        AgToF32(p, raw, lenp);
+        AgAdamStepF32(p, m, v, g, tmp, lr, beta1, beta2, eps, bc_m, bc_v, lenp);
+        AgFromF32(raw, m, lenp);
+        __memcpy(m_data + off, raw, bytes, NRAM2GDRAM);
+        AgFromF32(raw, v, lenp);
+        __memcpy(v_data + off, raw, bytes, NRAM2GDRAM);
+        AgAdamUpdateParamF32(p, m, v, tmp, lr, eps, bc_m, bc_v, lenp);
+        AgFromF32(raw, p, lenp);
+        __memcpy(param_data + off, raw, bytes, NRAM2GDRAM);
+    }
+}
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+bool AccumulateGradVecLaunch(const void *grad, float rate, void *tensor, MluScalarType type, int64_t num_elements,
+                             cnrtQueue_t queue) {
+    if (num_elements <= 0) {
+        return num_elements == 0;
+    }
+    switch (type) {
+    case MluScalarType::kF32:
+        AgAccumF32Kernel<<<AgGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<const float *>(grad), rate,
+                                                                 static_cast<float *>(tensor), num_elements);
+        return true;
+    case MluScalarType::kBF16:
+        AgAccum16Kernel<bfloat16_t><<<AgGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const bfloat16_t *>(grad), rate, static_cast<bfloat16_t *>(tensor), num_elements);
+        return true;
+    case MluScalarType::kF16:
+        AgAccum16Kernel<half><<<AgGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<const half *>(grad), rate,
+                                                                      static_cast<half *>(tensor), num_elements);
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool AdamAccumulateGradVecLaunch(const void *grad, void *param, void *m, void *v, float learning_rate, float beta1,
+                                 float beta2, float eps, float bias_correction_m, float bias_correction_v,
+                                 MluScalarType type, int64_t num_elements, cnrtQueue_t queue) {
+    if (num_elements <= 0) {
+        return num_elements == 0;
+    }
+    switch (type) {
+    case MluScalarType::kF32:
+        AgAdamF32Kernel<<<AgGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const float *>(grad), static_cast<float *>(param), num_elements, static_cast<float *>(m),
+            static_cast<float *>(v), learning_rate, beta1, beta2, eps, bias_correction_m, bias_correction_v);
+        return true;
+    case MluScalarType::kBF16:
+        AgAdam16Kernel<bfloat16_t><<<AgGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const bfloat16_t *>(grad), static_cast<bfloat16_t *>(param), num_elements,
+            static_cast<bfloat16_t *>(m), static_cast<bfloat16_t *>(v), learning_rate, beta1, beta2, eps,
+            bias_correction_m, bias_correction_v);
+        return true;
+    case MluScalarType::kF16:
+        AgAdam16Kernel<half><<<AgGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const half *>(grad), static_cast<half *>(param), num_elements, static_cast<half *>(m),
+            static_cast<half *>(v), learning_rate, beta1, beta2, eps, bias_correction_m, bias_correction_v);
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace infini_train::kernels::mlu

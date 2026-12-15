@@ -1,0 +1,199 @@
+// layernorm_vec.mlu / reduction_vec.mlu 的独立回归：直接包含生产文件，在同一份设备数据上与 layernorm.mlu /
+// reduction.mlu 的标量 kernel 逐位对比。测的就是同一份 kernel。
+//
+// 编译并运行（容器内；选一张空闲卡）：
+//   cncc -std=c++17 -o /tmp/nn_vec_test backends/mlu/tests/nn_vec_test.mlu \
+//       -Ibackends/mlu/src/kernels -Ibackends/mlu/src -I"$NEUWARE_HOME/include" -L"$NEUWARE_HOME/lib64" \
+//       -lcnrt -lstdc++ -lm -lpthread
+//   MLU_VISIBLE_DEVICES=<card> /tmp/nn_vec_test
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <random>
+#include <vector>
+
+#include "layernorm.mlu"
+#include "layernorm_vec.mlu"
+#include "reduction.mlu"
+#include "reduction_vec.mlu"
+
+// The reference LayerNorm parameter-grad kernel must run on a single task so that each
+// row accumulates over tokens in order, which is what the vectorized path reproduces.
+const cnrtDim3_t kSingleTaskDim = {1, 1, 1};
+
+#define CK(x)                                                                                                          \
+    do {                                                                                                               \
+        cnrtRet_t _r = (x);                                                                                            \
+        if (_r != cnrtSuccess) {                                                                                       \
+            printf("CNRT error %d at %s:%d: %s\n", (int)_r, __FILE__, __LINE__, #x);                                   \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+
+static cnrtQueue_t g_queue;
+
+static void *DevAlloc(int64_t bytes) {
+    void *p = nullptr;
+    CK(cnrtMalloc(&p, bytes));
+    return p;
+}
+
+// 不一致的元素个数（两边都是 NaN 视为相同）
+static int64_t DiffCount(const std::vector<float> &got, const std::vector<float> &ref) {
+    int64_t bad = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (got[i] != got[i] && ref[i] != ref[i]) {
+            continue;
+        }
+        bad += memcmp(&got[i], &ref[i], 4) != 0;
+    }
+    return bad;
+}
+
+// 有限、规格化的随机数（不含 NaN / inf / 非规格化数）
+static void Rand(std::vector<float> &v, unsigned seed, float lo, float hi) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (size_t i = 0; i < v.size(); ++i) {
+        float f = dist(rng);
+        if (f == 0.0f) {
+            f = 0.5f;
+        }
+        v[i] = f;
+    }
+}
+
+// grad_weight / grad_bias：标量版（单 task）与向量版逐位对比
+static int CheckLayernormParamGrad() {
+    const int64_t shapes[][2] = {{37, 768}, {1280, 768}, {3, 30000}, {1, 768}, {64, 64}, {129, 2304}};
+    int failures = 0;
+    for (const auto &s : shapes) {
+        const int64_t T = s[0], D = s[1], n = T * D;
+        std::vector<float> hx(n), hg(n), hmean(T), hrstd(T), gw(D), gb(D), gw_ref(D), gb_ref(D);
+        Rand(hx, 101u + (unsigned)n, -3.0f, 3.0f);
+        Rand(hg, 103u + (unsigned)n, -3.0f, 3.0f);
+        Rand(hmean, 107u + (unsigned)T, -1.0f, 1.0f);
+        Rand(hrstd, 109u + (unsigned)T, 0.5f, 2.0f);
+        void *dx = DevAlloc(n * 4), *dg = DevAlloc(n * 4), *dm = DevAlloc(T * 4), *dr = DevAlloc(T * 4);
+        void *dw = DevAlloc(D * 4), *db = DevAlloc(D * 4), *dw_ref = DevAlloc(D * 4), *db_ref = DevAlloc(D * 4);
+        CK(cnrtMemcpy(dx, hx.data(), n * 4, cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dg, hg.data(), n * 4, cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dm, hmean.data(), T * 4, cnrtMemcpyHostToDev));
+        CK(cnrtMemcpy(dr, hrstd.data(), T * 4, cnrtMemcpyHostToDev));
+        cnrtNotifier_t n0, n1, n2;
+        CK(cnrtNotifierCreate(&n0));
+        CK(cnrtNotifierCreate(&n1));
+        CK(cnrtNotifierCreate(&n2));
+        CK(cnrtPlaceNotifier(n0, g_queue));
+        LayerNormParameterGradKernel<float><<<kSingleTaskDim, cnrtFuncTypeBlock, g_queue>>>(
+            static_cast<const float *>(dx), static_cast<const float *>(dg), static_cast<const float *>(dm),
+            static_cast<const float *>(dr), static_cast<float *>(dw_ref), static_cast<float *>(db_ref), T, D);
+        CK(cnrtPlaceNotifier(n1, g_queue));
+        infini_train::kernels::mlu::LayerNormParameterGradVecLaunchF32(dw, db, dx, dg, static_cast<const float *>(dm),
+                                                                       static_cast<const float *>(dr), T, D, g_queue);
+        CK(cnrtPlaceNotifier(n2, g_queue));
+        const cnrtRet_t sync = cnrtQueueSync(g_queue);
+        if (sync != cnrtSuccess) {
+            printf("VEC KERNEL FAILED: sync %d\n", (int)sync);
+            cnrtGetLastError();
+        }
+        CK(cnrtMemcpy(gw_ref.data(), dw_ref, D * 4, cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gb_ref.data(), db_ref, D * 4, cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gw.data(), dw, D * 4, cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(gb.data(), db, D * 4, cnrtMemcpyDevToHost));
+        float s_us = 0, v_us = 0;
+        CK(cnrtNotifierDuration(n0, n1, &s_us));
+        CK(cnrtNotifierDuration(n1, n2, &v_us));
+        cnrtNotifierDestroy(n0);
+        cnrtNotifierDestroy(n1);
+        cnrtNotifierDestroy(n2);
+        cnrtFree(dx);
+        cnrtFree(dg);
+        cnrtFree(dm);
+        cnrtFree(dr);
+        cnrtFree(dw);
+        cnrtFree(db);
+        cnrtFree(dw_ref);
+        cnrtFree(db_ref);
+        const int64_t bad = DiffCount(gw, gw_ref) + DiffCount(gb, gb_ref);
+        const bool ok = bad == 0 && sync == cnrtSuccess;
+        failures += ok ? 0 : 1;
+        printf("[%s] layernorm param grad tokens=%5lld dim=%6lld | bit diffs(grad_w+grad_b)=%lld | scalar %10.0f us  "
+               "vec %8.0f us\n",
+               ok ? " PASS " : " FAIL ", (long long)T, (long long)D, bad, s_us, v_us);
+    }
+    return failures;
+}
+
+// Max 前向：标量版与向量版逐位对比
+static int CheckMax() {
+    const int64_t shapes[][2]
+        = {{50304, 37}, {1152, 64}, {77, 5}, {1, 7}, {16447, 3}, {16384, 9}, {65537, 2}, {64, 1000}};
+    int failures = 0;
+    for (const auto &s : shapes) {
+        const int64_t H = s[0], N = s[1], n = H * N;
+        std::vector<float> hx(n), o(N), o_ref(N);
+        Rand(hx, 211u + (unsigned)n, -10.0f, 10.0f);
+        for (int64_t i = 0; i < N; ++i) {
+            hx[i * H + (i * 7919) % H] = 1e30f; // 每条线放一个明显的最大值
+            hx[i * H + (i * 104729) % H] = -1e30f;
+        }
+        void *dx = DevAlloc(n * 4), *dout = DevAlloc(N * 4), *dref = DevAlloc(N * 4);
+        CK(cnrtMemcpy(dx, hx.data(), n * 4, cnrtMemcpyHostToDev));
+        cnrtNotifier_t n0, n1, n2;
+        CK(cnrtNotifierCreate(&n0));
+        CK(cnrtNotifierCreate(&n1));
+        CK(cnrtNotifierCreate(&n2));
+        CK(cnrtPlaceNotifier(n0, g_queue));
+        // reduction.mlu 的匿名 namespace 嵌在 infini_train::kernels::mlu 里，所以要用带命名空间的名字
+        infini_train::kernels::mlu::MaxForwardKernel<float>
+            <<<infini_train::kernels::mlu::kReduceDim, cnrtFuncTypeBlock, g_queue>>>(static_cast<const float *>(dx),
+                                                                                     static_cast<float *>(dref), H, N);
+        CK(cnrtPlaceNotifier(n1, g_queue));
+        infini_train::kernels::mlu::MaxForwardVecLaunchF32(dx, dout, H, N, g_queue);
+        CK(cnrtPlaceNotifier(n2, g_queue));
+        const cnrtRet_t sync = cnrtQueueSync(g_queue);
+        if (sync != cnrtSuccess) {
+            printf("VEC KERNEL FAILED: sync %d\n", (int)sync);
+            cnrtGetLastError();
+        }
+        CK(cnrtMemcpy(o_ref.data(), dref, N * 4, cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(o.data(), dout, N * 4, cnrtMemcpyDevToHost));
+        float s_us = 0, v_us = 0;
+        CK(cnrtNotifierDuration(n0, n1, &s_us));
+        CK(cnrtNotifierDuration(n1, n2, &v_us));
+        cnrtNotifierDestroy(n0);
+        cnrtNotifierDestroy(n1);
+        cnrtNotifierDestroy(n2);
+        cnrtFree(dx);
+        cnrtFree(dout);
+        cnrtFree(dref);
+        const int64_t bad = DiffCount(o, o_ref);
+        int64_t wrong = 0;
+        for (int64_t i = 0; i < N; ++i) {
+            float m = hx[i * H];
+            for (int64_t h = 1; h < H; ++h) { m = hx[i * H + h] > m ? hx[i * H + h] : m; }
+            wrong += memcmp(&o[i], &m, 4) != 0;
+        }
+        const bool ok = bad == 0 && wrong == 0 && sync == cnrtSuccess;
+        failures += ok ? 0 : 1;
+        printf("[%s] max forward H=%6lld lines=%5lld | bit diffs vs scalar=%lld vs host=%lld | scalar %10.0f us  vec "
+               "%8.0f us\n",
+               ok ? " PASS " : " FAIL ", (long long)H, (long long)N, bad, wrong, s_us, v_us);
+    }
+    return failures;
+}
+
+int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    CK(cnrtSetDevice(0));
+    CK(cnrtQueueCreate(&g_queue));
+    int failures = CheckLayernormParamGrad();
+    failures += CheckMax();
+    printf("nn vec check: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    CK(cnrtQueueDestroy(g_queue));
+    return failures == 0 ? 0 : 1;
+}

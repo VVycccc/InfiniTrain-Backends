@@ -49,4 +49,8 @@ private:
 };
 #endif // USE_CNNL
 
+// With MLU_DEBUG_SYNC=1, synchronize the queue after a kernel launch and log the kernel name:
+// CNRT reports device-side failures without saying which kernel caused them.
+void DebugSyncQueue(cnrtQueue_t queue, const char *kernel_name);
+
 } // namespace infini_train::core::mlu

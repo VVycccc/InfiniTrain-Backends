@@ -175,7 +175,7 @@ BinaryBackwardImpl(const std::shared_ptr<Tensor> &grad_output, const std::shared
 std::shared_ptr<Tensor> ScalarForwardImpl(const std::shared_ptr<Tensor> &input, float value, MluBinaryOp op) {
     auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(), input->GetDevice());
     const auto queue = CurrentQueue(input->GetDevice());
-    core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
             ScalarForwardLaunch(output->DataPtr(), input->DataPtr(), value, op, MluTypeTag<T>(),
@@ -341,36 +341,115 @@ std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a, const st
 std::shared_ptr<Tensor> EqualsScalarForward(const std::shared_ptr<Tensor> &x, float value) {
     return CompareScalarForward(x, value, MluCompareOp::kEquals);
 }
-std::shared_ptr<Tensor> LtForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    return CompareForward(a, b, MluCompareOp::kLt);
+std::shared_ptr<Tensor> GeScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
+    // 对齐上游 CUDA：输出保持输入 dtype（1/0 值），非 bool
+    auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(), input->GetDevice());
+    const double value = static_cast<double>(scalar);
+    const auto queue = CurrentQueue(input->GetDevice());
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
+        input->Dtype(),
+        [=]<typename T>() {
+            GeScalarForwardLaunch(output->DataPtr(), input->DataPtr(), value, MluTypeTag<T>(),
+                                  static_cast<int64_t>(input->NumElements()), queue);
+            ::infini_train::core::mlu::DebugSyncQueue(queue, "GeScalarForward");
+        },
+        "MLU GeScalarForward");
+    return output;
 }
-std::shared_ptr<Tensor> LtScalarForward(const std::shared_ptr<Tensor> &x, float value) {
-    return CompareScalarForward(x, value, MluCompareOp::kLt);
+
+std::shared_ptr<Tensor> LtScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
+    // 对齐上游 CUDA：输出保持输入 dtype（1/0 值），非 bool
+    auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(), input->GetDevice());
+    const double value = static_cast<double>(scalar);
+    const auto queue = CurrentQueue(input->GetDevice());
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
+        input->Dtype(),
+        [=]<typename T>() {
+            LtScalarForwardLaunch(output->DataPtr(), input->DataPtr(), value, MluTypeTag<T>(),
+                                  static_cast<int64_t>(input->NumElements()), queue);
+            ::infini_train::core::mlu::DebugSyncQueue(queue, "LtScalarForward");
+        },
+        "MLU LtScalarForward");
+    return output;
 }
-std::shared_ptr<Tensor> LeForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    return CompareForward(a, b, MluCompareOp::kLe);
+
+std::shared_ptr<Tensor> LogicalForwardImpl(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+                                           MluBinaryOp op) {
+    // Or/And 走全类型通道（对齐上游 CUDA OrForward/AndForward 的 INFINI_ALL_NUMERIC_TYPES）：
+    // TP 掩码路径在 int64 的位置张量上做比较结果合并。eval 在设备内经 float 中转，
+    // 对 1/0 判定无精度损失；算术算子仍走 BinaryForwardImpl 的浮点通道不受影响。
+    const DataType promoted = PromoteDataTypes(a->Dtype(), b->Dtype());
+    auto ap = Promote(a, promoted);
+    auto bp = Promote(b, promoted);
+    // 与 CUDA 版一致：只假设 b -> a 单向广播
+    CHECK(a->NumElements() >= b->NumElements() && a->NumElements() % b->NumElements() == 0);
+
+    auto output = std::make_shared<Tensor>(a->Dims(), promoted, a->GetDevice());
+    const auto meta = MakeBroadcastMeta(ap->Dims(), bp->Dims(), output->Dims());
+    const auto queue = CurrentQueue(a->GetDevice());
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
+        promoted,
+        [=]<typename T>() {
+            BinaryForwardLaunch(output->DataPtr(), ap->DataPtr(), bp->DataPtr(), op, MluTypeTag<T>(), meta,
+                                static_cast<int64_t>(output->NumElements()), queue);
+            ::infini_train::core::mlu::DebugSyncQueue(queue, "LogicalForward");
+        },
+        "MLU LogicalForward");
+    return output;
 }
-std::shared_ptr<Tensor> LeScalarForward(const std::shared_ptr<Tensor> &x, float value) {
-    return CompareScalarForward(x, value, MluCompareOp::kLe);
-}
-std::shared_ptr<Tensor> GtForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    return CompareForward(a, b, MluCompareOp::kGt);
-}
-std::shared_ptr<Tensor> GtScalarForward(const std::shared_ptr<Tensor> &x, float value) {
-    return CompareScalarForward(x, value, MluCompareOp::kGt);
-}
-std::shared_ptr<Tensor> GeForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    return CompareForward(a, b, MluCompareOp::kGe);
-}
-std::shared_ptr<Tensor> GeScalarForward(const std::shared_ptr<Tensor> &x, float value) {
-    return CompareScalarForward(x, value, MluCompareOp::kGe);
+
+std::shared_ptr<Tensor> OrForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    // 对齐上游 CUDA：同 dtype 广播二元，非零判真输出 1/0；反向框架层 FATAL 不注册
+    return LogicalForwardImpl(a, b, MluBinaryOp::kOr);
 }
 std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    return CompareForward(a, b, MluCompareOp::kAnd);
+    return LogicalForwardImpl(a, b, MluBinaryOp::kAnd);
 }
-std::shared_ptr<Tensor> OrForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-    return CompareForward(a, b, MluCompareOp::kOr);
+
+std::shared_ptr<Tensor> GeForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    // 对齐上游 CUDA：同 dtype 广播二元比较，1/0；反向框架层 FATAL 不注册
+    return LogicalForwardImpl(a, b, MluBinaryOp::kGe);
 }
+std::shared_ptr<Tensor> GtForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return LogicalForwardImpl(a, b, MluBinaryOp::kGt);
+}
+std::shared_ptr<Tensor> LeForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return LogicalForwardImpl(a, b, MluBinaryOp::kLe);
+}
+std::shared_ptr<Tensor> LtForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    return LogicalForwardImpl(a, b, MluBinaryOp::kLt);
+}
+std::shared_ptr<Tensor> GtScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
+    // 对齐上游 CUDA：输出保持输入 dtype（1/0 值），非 bool
+    auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(), input->GetDevice());
+    const double value = static_cast<double>(scalar);
+    const auto queue = CurrentQueue(input->GetDevice());
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
+        input->Dtype(),
+        [=]<typename T>() {
+            GtScalarForwardLaunch(output->DataPtr(), input->DataPtr(), value, MluTypeTag<T>(),
+                                  static_cast<int64_t>(input->NumElements()), queue);
+            ::infini_train::core::mlu::DebugSyncQueue(queue, "GtScalarForward");
+        },
+        "MLU GtScalarForward");
+    return output;
+}
+std::shared_ptr<Tensor> LeScalarForward(const std::shared_ptr<Tensor> &input, float scalar) {
+    auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(), input->GetDevice());
+    const double value = static_cast<double>(scalar);
+    const auto queue = CurrentQueue(input->GetDevice());
+    core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
+        input->Dtype(),
+        [=]<typename T>() {
+            LeScalarForwardLaunch(output->DataPtr(), input->DataPtr(), value, MluTypeTag<T>(),
+                                  static_cast<int64_t>(input->NumElements()), queue);
+            ::infini_train::core::mlu::DebugSyncQueue(queue, "LeScalarForward");
+        },
+        "MLU LeScalarForward");
+    return output;
+}
+
+// ----------------------------- 二元 -----------------------------
 
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
     return BinaryForwardImpl(a, b, MluBinaryOp::kAdd);

@@ -1,0 +1,156 @@
+// VocabParallelCrossEntropyBackward：词表分片 CE 的反向（TP 路径专用）。
+// 纯 BANG C kernel + 启动器（cncc 编译，只允许 C++11 级别语法，不含框架头）。
+// 框架集成见同目录 vocab_parallel_cross_entropy.cc；数学对齐上游
+// src/kernels/cuda/vocab_parallel_cross_entropy.cu 的 Backward kernel。
+//
+// 并行方式：按行 = taskId、步长 taskDim 分给全部 MLU core；行内按 kChunkElems 分块 DMA 进 NRAM
+// 后用向量指令处理。逐元素的运算顺序与逐元素标量版相同（每次乘/减各舍入一次），结果逐位一致。
+// 向量 count 必须是 64 的倍数；pad 区只参与计算、不回写。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_kernel_api.h"
+
+namespace {
+using infini_train::kernels::mlu::MluScalarType;
+
+// 每块元素数：float 下 3 个 FP32 缓冲加 2 个原 dtype 缓冲最多 320 KiB（NRAM 为 512 KiB）
+constexpr int64_t kChunkElems = 16384;
+constexpr int kVecAlign = 64;
+constexpr int kChunkPadded = kChunkElems + kVecAlign;
+
+// len 为本块有效元素数，返回值是补齐到 64 的倍数后的长度
+__mlu_device__ int VpcePadded(int64_t total, int64_t off, int *len) {
+    const int64_t remaining = total - off;
+    *len = remaining < kChunkElems ? static_cast<int>(remaining) : static_cast<int>(kChunkElems);
+    return (*len + kVecAlign - 1) / kVecAlign * kVecAlign;
+}
+
+// 把一段 GDRAM 搬进 NRAM 并转成 FP32 视图 dst；float 输入时直接搬进 dst，raw 不用
+__mlu_device__ void VpceLoad(float *dst, float *raw, const float *src, int len, int lenp) {
+    __memcpy(dst, src, len * sizeof(float), GDRAM2NRAM);
+}
+__mlu_device__ void VpceLoad(float *dst, half *raw, const half *src, int len, int lenp) {
+    __memcpy(raw, src, len * sizeof(half), GDRAM2NRAM);
+    __bang_half2float(dst, raw, lenp);
+}
+__mlu_device__ void VpceLoad(float *dst, bfloat16_t *raw, const bfloat16_t *src, int len, int lenp) {
+    __memcpy(raw, src, len * sizeof(bfloat16_t), GDRAM2NRAM);
+    __bang_bfloat162float(dst, raw, lenp);
+}
+
+__mlu_device__ void VpceStore(float *out, float *raw, const float *src, int len, int lenp) {
+    __memcpy(out, src, len * sizeof(float), NRAM2GDRAM);
+}
+__mlu_device__ void VpceStore(half *out, half *raw, const float *src, int len, int lenp) {
+    __bang_float2half(raw, src, lenp);
+    __memcpy(out, raw, len * sizeof(half), NRAM2GDRAM);
+}
+__mlu_device__ void VpceStore(bfloat16_t *out, bfloat16_t *raw, const float *src, int len, int lenp) {
+    __bang_float2bfloat16(raw, src, lenp);
+    __memcpy(out, raw, len * sizeof(bfloat16_t), NRAM2GDRAM);
+}
+
+// float 输入时原 dtype 缓冲就是 FP32 视图本身
+template <typename T> __mlu_device__ T *VpceRaw(T *raw, float *dst) { return raw; }
+__mlu_device__ float *VpceRaw(float *raw, float *dst) { return dst; }
+
+// grad[r,j] = dm*s*vm - (t==j)*row_scale - dm*smoothing_term*vm[j]，再整体乘 vm[j]
+template <typename T>
+__mlu_global__ void VocabParallelCEBackwardKernel(const T *softmax_local, const T *dloss_buf, const T *target_mask_row,
+                                                  const int64_t *masked_target, const T *valid_mask_local,
+                                                  T *grad_input, int64_t rows, int64_t V_local, int dloss_is_scalar,
+                                                  float one_minus_label_smoothing, float smoothing_term) {
+    __nram__ T raw_s[kChunkPadded];
+    __nram__ T raw_v[kChunkPadded];
+    __nram__ float sf[kChunkPadded];
+    __nram__ float vf[kChunkPadded];
+    __nram__ float w[kChunkPadded];
+    T *raw_s_ptr = VpceRaw(raw_s, sf);
+    T *raw_v_ptr = VpceRaw(raw_v, vf);
+
+    for (int64_t r = taskId; r < rows; r += taskDim) {
+        const float dm = static_cast<float>(dloss_is_scalar ? dloss_buf[0] : dloss_buf[r]);
+        const float vm_row = 1.0f - static_cast<float>(target_mask_row[r]);
+        const float row_scale = dm * one_minus_label_smoothing * vm_row;
+        const int64_t t = masked_target[r];
+        const float smooth = dm * smoothing_term;
+        const T *sm = softmax_local + r * V_local;
+        const T *vm = valid_mask_local;
+        T *gi = grad_input + r * V_local;
+
+        for (int64_t off = 0; off < V_local; off += kChunkElems) {
+            int len = 0;
+            const int lenp = VpcePadded(V_local, off, &len);
+            VpceLoad(sf, raw_s_ptr, sm + off, len, lenp);
+            VpceLoad(vf, raw_v_ptr, vm + off, len, lenp);
+            __bang_mul_scalar(sf, sf, dm, lenp);
+            if (t >= off && t < off + len) {
+                sf[t - off] -= row_scale;
+            }
+            __bang_mul_scalar(w, vf, smooth, lenp);
+            __bang_sub(sf, sf, w, lenp);
+            __bang_mul(sf, sf, vf, lenp);
+            VpceStore(gi + off, raw_s_ptr, sf, len, lenp);
+        }
+    }
+}
+
+// Block 任务 + dim = {4, cluster 数, 1}：taskDim 等于设备的 MLU core 总数（MLU590 为 32）。
+// 查不到时退回 16（与旧实现一致）。
+cnrtDim3_t VpceGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+template <typename T>
+void VocabParallelCEBackwardTyped(const void *softmax_local, const void *dloss_buf, const void *target_mask_row,
+                                  const void *masked_target, const void *valid_mask_local, void *grad_input,
+                                  int64_t rows, int64_t V_local, int dloss_is_scalar, float one_minus_label_smoothing,
+                                  float smoothing_term, cnrtQueue_t queue) {
+    VocabParallelCEBackwardKernel<T><<<VpceGrid(), cnrtFuncTypeBlock, queue>>>(
+        static_cast<const T *>(softmax_local), static_cast<const T *>(dloss_buf),
+        static_cast<const T *>(target_mask_row), static_cast<const int64_t *>(masked_target),
+        static_cast<const T *>(valid_mask_local), static_cast<T *>(grad_input), rows, V_local, dloss_is_scalar,
+        one_minus_label_smoothing, smoothing_term);
+}
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+void VocabParallelCEBackwardLaunch(const void *softmax_local, const void *dloss_buf, const void *target_mask_row,
+                                   const void *masked_target, const void *valid_mask_local, void *grad_input,
+                                   int64_t rows, int64_t V_local, int dloss_is_scalar, float one_minus_label_smoothing,
+                                   float smoothing_term, MluScalarType type, cnrtQueue_t queue) {
+    switch (type) {
+    case MluScalarType::kF16:
+        VocabParallelCEBackwardTyped<half>(softmax_local, dloss_buf, target_mask_row, masked_target, valid_mask_local,
+                                           grad_input, rows, V_local, dloss_is_scalar, one_minus_label_smoothing,
+                                           smoothing_term, queue);
+        return;
+    case MluScalarType::kBF16:
+        VocabParallelCEBackwardTyped<bfloat16_t>(softmax_local, dloss_buf, target_mask_row, masked_target,
+                                                 valid_mask_local, grad_input, rows, V_local, dloss_is_scalar,
+                                                 one_minus_label_smoothing, smoothing_term, queue);
+        return;
+    case MluScalarType::kF32:
+        VocabParallelCEBackwardTyped<float>(softmax_local, dloss_buf, target_mask_row, masked_target, valid_mask_local,
+                                            grad_input, rows, V_local, dloss_is_scalar, one_minus_label_smoothing,
+                                            smoothing_term, queue);
+        return;
+    default:
+        return;
+    }
+}
+
+} // namespace infini_train::kernels::mlu

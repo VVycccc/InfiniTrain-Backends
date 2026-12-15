@@ -1,0 +1,419 @@
+// Softmax 前向与反向的向量化路径（FP32 / BF16 / FP16，inner_size == 1）。纯 BANG C，不含框架头。
+// 分发在 softmax.mlu；开关见 mlu_fast_path.h。
+//
+// 两种切分：
+//  1) 小轴（axis_size <= 256，覆盖 GPT-2 注意力 axis=64）：每次把多行（R_batch = 64..256）一次 DMA 搬进 NRAM，
+//     用 __bang_transpose 转成 [axis_size, r_pad]，沿 axis_size 对 r_pad 宽向量做顺序归约与归一化，再转置写回。
+//     因为沿 axis 保持与标量完全相同的顺序累加，反向逐位一致，前向与 expf 差 <= 2 ulp，单次耗时从 18.5 s 降到毫秒级。
+//  2) 大轴（axis_size > 256）：按行分给全部 MLU core，行内按 16384 分块 NRAM 向量规约（<=16384 时 GDRAM 只读一次）。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_fast_path.h"
+
+namespace {
+using infini_train::kernels::mlu::MluScalarType;
+
+constexpr int64_t SmSmallMaxAxis = 256;
+constexpr int64_t SmSmallTileElems = 16384;
+constexpr int SmAlign16 = 128;
+constexpr int64_t SmSmallBufElems = SmSmallTileElems + SmAlign16;
+
+constexpr int64_t SmLargeChunk = 16384;
+constexpr int64_t SmLargePadded = SmLargeChunk + SmAlign16;
+
+constexpr float SmExpLo = -110.0f;
+constexpr float SmExpHi = 88.0f;
+
+cnrtDim3_t SmGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+inline __mlu_device__ void SmToF32(float *dst, const bfloat16_t *src, int n) { __bang_bfloat162float(dst, src, n); }
+inline __mlu_device__ void SmToF32(float *dst, const half *src, int n) { __bang_half2float(dst, src, n); }
+inline __mlu_device__ void SmFromF32(bfloat16_t *dst, const float *src, int n) { __bang_float2bfloat16(dst, src, n); }
+inline __mlu_device__ void SmFromF32(half *dst, const float *src, int n) { __bang_float2half(dst, src, n); }
+
+// 仅用于 softmax 的 exp(x)，输入恒 <= 0（除非 NaN），夹到 [-110, 88] 后按 CeExp 同款 Cody-Waite + 7 阶多项式计算，
+// 并透传 NaN。n 为 64 的倍数，dst 可与 src 同址。
+__mlu_device__ void SmExp(float *dst, float *t, float *p, float *src, int n) {
+    // 先算 NaN 掩码（src == src ? -1 : 0），保存在 p；注意后面需要 3 块暂存，先暂借 dst 放 clamped
+    __bang_maximum_scalar(t, src, SmExpLo, n);
+    __bang_minimum_scalar(t, t, SmExpHi, n);
+    // nf = round(x * log2e)
+    __bang_mul_scalar(p, t, 1.4426950408889634f, n);
+    __bang_add_scalar(p, p, 0.5f, n);
+    __bang_floor(p, p, n);
+    // r = x - nf * ln2_hi - nf * ln2_lo（dst 暂存 r）
+    __bang_mul_scalar(dst, p, 0.693145751953125f, n);
+    __bang_sub(dst, t, dst, n);
+    __bang_mul_scalar(t, p, 1.428606765330187e-06f, n);
+    __bang_sub(dst, dst, t, n);
+    // Horner exp(r) -> t
+    __bang_mul_scalar(t, dst, 1.9841269841269841e-04f, n);
+    __bang_add_scalar(t, t, 1.3888888888888889e-03f, n);
+    __bang_mul(t, t, dst, n);
+    __bang_add_scalar(t, t, 8.3333333333333333e-03f, n);
+    __bang_mul(t, t, dst, n);
+    __bang_add_scalar(t, t, 4.1666666666666664e-02f, n);
+    __bang_mul(t, t, dst, n);
+    __bang_add_scalar(t, t, 1.6666666666666667e-01f, n);
+    __bang_mul(t, t, dst, n);
+    __bang_add_scalar(t, t, 0.5f, n);
+    __bang_mul(t, t, dst, n);
+    __bang_add_scalar(t, t, 1.0f, n);
+    __bang_mul(t, t, dst, n);
+    __bang_add_scalar(t, t, 1.0f, n);
+    // 2^nf = 2^(nf+64) * 2^-64
+    __bang_add_scalar(p, p, 64.0f, n);
+    __bang_pow2(p, p, n);
+    __bang_mul(t, t, p, n);
+    __bang_mul_scalar(t, t, 5.421010862427522e-20f, n);
+    // NaN 透传：若 src != src（如整行 -inf 产生 NaN），保留 src（NaN）
+    __bang_le(p, src, src, n);
+    __bang_float2int32_tz(reinterpret_cast<int32_t *>(p), p, n, 0);
+    __bang_neg(reinterpret_cast<int32_t *>(p), reinterpret_cast<int32_t *>(p), n);
+    __bang_band(reinterpret_cast<int32_t *>(t), reinterpret_cast<int32_t *>(t), reinterpret_cast<int32_t *>(p), n);
+    __bang_bnot(reinterpret_cast<int32_t *>(p), reinterpret_cast<int32_t *>(p), n);
+    __bang_band(reinterpret_cast<int32_t *>(p), reinterpret_cast<int32_t *>(src), reinterpret_cast<int32_t *>(p), n);
+    __bang_bor(reinterpret_cast<int32_t *>(dst), reinterpret_cast<int32_t *>(t), reinterpret_cast<int32_t *>(p), n);
+}
+
+// ----------------------------- 小轴前向（axis_size <= 256） -----------------------------
+
+template <typename T>
+__mlu_global__ void SmFwdSmallKernel(T *output, const T *input, int64_t rows, int64_t axis_size, int64_t r_batch) {
+    __nram__ T raw[SmSmallBufElems];
+    __nram__ float x[SmSmallBufElems];
+    __nram__ float xt[SmSmallBufElems];
+    __nram__ float t[SmSmallBufElems];
+    __nram__ float p[SmSmallBufElems];
+    __nram__ float rmax[SmSmallMaxAxis];
+    __nram__ float rsum[SmSmallMaxAxis];
+
+    const int64_t num_tiles = (rows + r_batch - 1) / r_batch;
+    for (int64_t tile = taskId; tile < num_tiles; tile += taskDim) {
+        const int64_t r0 = tile * r_batch;
+        const int64_t rem = rows - r0;
+        const int r_cnt = rem < r_batch ? static_cast<int>(rem) : static_cast<int>(r_batch);
+        const int r_pad = (r_cnt + 63) / 64 * 64;
+        const int valid_elems = r_cnt * static_cast<int>(axis_size);
+        const int total_elems = r_pad * static_cast<int>(axis_size);
+
+        if (r_cnt < r_pad) {
+            __bang_write_value(x, total_elems, 0.0f);
+        }
+        if constexpr (sizeof(T) == sizeof(float)) {
+            __memcpy(x, input + r0 * axis_size, valid_elems * sizeof(float), GDRAM2NRAM);
+        } else {
+            const int conv_n = (valid_elems + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+            __memcpy(raw, input + r0 * axis_size, valid_elems * sizeof(T), GDRAM2NRAM);
+            SmToF32(x, raw, conv_n);
+            if (r_cnt < r_pad) {
+                for (int i = valid_elems; i < total_elems && i < conv_n; ++i) { x[i] = 0.0f; }
+            }
+        }
+
+        __bang_transpose(xt, x, static_cast<uint32_t>(r_pad), static_cast<uint32_t>(axis_size));
+        __memcpy(rmax, xt, r_pad * sizeof(float), NRAM2NRAM);
+        for (int64_t j = 1; j < axis_size; ++j) { __bang_maximum(rmax, rmax, xt + j * r_pad, r_pad); }
+        for (int64_t j = 0; j < axis_size; ++j) { __bang_sub(xt + j * r_pad, xt + j * r_pad, rmax, r_pad); }
+        SmExp(xt, t, p, xt, total_elems);
+        __memcpy(rsum, xt, r_pad * sizeof(float), NRAM2NRAM);
+        for (int64_t j = 1; j < axis_size; ++j) { __bang_add(rsum, rsum, xt + j * r_pad, r_pad); }
+        for (int64_t j = 0; j < axis_size; ++j) { __bang_div(xt + j * r_pad, xt + j * r_pad, rsum, r_pad); }
+        __bang_transpose(x, xt, static_cast<uint32_t>(axis_size), static_cast<uint32_t>(r_pad));
+
+        if constexpr (sizeof(T) == sizeof(float)) {
+            __memcpy(output + r0 * axis_size, x, valid_elems * sizeof(float), NRAM2GDRAM);
+        } else {
+            const int conv_n = (valid_elems + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+            SmFromF32(raw, x, conv_n);
+            __memcpy(output + r0 * axis_size, raw, valid_elems * sizeof(T), NRAM2GDRAM);
+        }
+    }
+}
+
+// ----------------------------- 小轴反向（axis_size <= 256） -----------------------------
+
+template <typename T>
+__mlu_global__ void SmBwdSmallKernel(T *grad_input, const T *grad_output, const T *output, int64_t rows,
+                                     int64_t axis_size, int64_t r_batch) {
+    __nram__ T raw[SmSmallBufElems];
+    __nram__ float go[SmSmallBufElems];
+    __nram__ float out[SmSmallBufElems];
+    __nram__ float got[SmSmallBufElems];
+    __nram__ float outt[SmSmallBufElems];
+    __nram__ float rsum[SmSmallMaxAxis];
+    __nram__ float tmp[SmSmallMaxAxis];
+
+    const int64_t num_tiles = (rows + r_batch - 1) / r_batch;
+    for (int64_t tile = taskId; tile < num_tiles; tile += taskDim) {
+        const int64_t r0 = tile * r_batch;
+        const int64_t rem = rows - r0;
+        const int r_cnt = rem < r_batch ? static_cast<int>(rem) : static_cast<int>(r_batch);
+        const int r_pad = (r_cnt + 63) / 64 * 64;
+        const int valid_elems = r_cnt * static_cast<int>(axis_size);
+        const int total_elems = r_pad * static_cast<int>(axis_size);
+
+        if (r_cnt < r_pad) {
+            __bang_write_value(go, total_elems, 0.0f);
+            __bang_write_value(out, total_elems, 0.0f);
+        }
+        if constexpr (sizeof(T) == sizeof(float)) {
+            __memcpy(go, grad_output + r0 * axis_size, valid_elems * sizeof(float), GDRAM2NRAM);
+            __memcpy(out, output + r0 * axis_size, valid_elems * sizeof(float), GDRAM2NRAM);
+        } else {
+            const int conv_n = (valid_elems + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+            __memcpy(raw, grad_output + r0 * axis_size, valid_elems * sizeof(T), GDRAM2NRAM);
+            SmToF32(go, raw, conv_n);
+            __memcpy(raw, output + r0 * axis_size, valid_elems * sizeof(T), GDRAM2NRAM);
+            SmToF32(out, raw, conv_n);
+        }
+
+        __bang_transpose(got, go, static_cast<uint32_t>(r_pad), static_cast<uint32_t>(axis_size));
+        __bang_transpose(outt, out, static_cast<uint32_t>(r_pad), static_cast<uint32_t>(axis_size));
+
+        __bang_mul(rsum, got, outt, r_pad);
+        for (int64_t j = 1; j < axis_size; ++j) {
+            __bang_mul(tmp, got + j * r_pad, outt + j * r_pad, r_pad);
+            __bang_add(rsum, rsum, tmp, r_pad);
+        }
+        for (int64_t j = 0; j < axis_size; ++j) {
+            __bang_sub(got + j * r_pad, got + j * r_pad, rsum, r_pad);
+            __bang_mul(got + j * r_pad, outt + j * r_pad, got + j * r_pad, r_pad);
+        }
+        __bang_transpose(go, got, static_cast<uint32_t>(axis_size), static_cast<uint32_t>(r_pad));
+
+        if constexpr (sizeof(T) == sizeof(float)) {
+            __memcpy(grad_input + r0 * axis_size, go, valid_elems * sizeof(float), NRAM2GDRAM);
+        } else {
+            const int conv_n = (valid_elems + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+            SmFromF32(raw, go, conv_n);
+            __memcpy(grad_input + r0 * axis_size, raw, valid_elems * sizeof(T), NRAM2GDRAM);
+        }
+    }
+}
+
+// ----------------------------- 大轴前向 / 反向（axis_size > 256） -----------------------------
+
+template <typename T>
+__mlu_device__ void SmLoadRowChunk(float *xf, T *raw, const T *src, int len, int lenp, float pad_val) {
+    if constexpr (sizeof(T) == sizeof(float)) {
+        __memcpy(xf, src, len * sizeof(float), GDRAM2NRAM);
+    } else {
+        __memcpy(raw, src, len * sizeof(T), GDRAM2NRAM);
+        SmToF32(xf, raw, lenp);
+    }
+    for (int i = len; i < lenp; ++i) { xf[i] = pad_val; }
+}
+
+template <typename T> __mlu_device__ void SmStoreRowChunk(T *dst, T *raw, const float *xf, int len, int lenp) {
+    if constexpr (sizeof(T) == sizeof(float)) {
+        __memcpy(dst, xf, len * sizeof(float), NRAM2GDRAM);
+    } else {
+        SmFromF32(raw, xf, lenp);
+        __memcpy(dst, raw, len * sizeof(T), NRAM2GDRAM);
+    }
+}
+
+template <typename T> __mlu_global__ void SmFwdLargeKernel(T *output, const T *input, int64_t rows, int64_t axis_size) {
+    __nram__ T raw[SmLargePadded];
+    __nram__ float xf[SmLargePadded];
+    __nram__ float t[SmLargePadded];
+    __nram__ float p[SmLargePadded];
+    __nram__ float red[64];
+
+    for (int64_t row = taskId; row < rows; row += taskDim) {
+        const T *src_row = input + row * axis_size;
+        T *dst_row = output + row * axis_size;
+        if (axis_size <= SmLargeChunk) {
+            const int len = static_cast<int>(axis_size);
+            const int lenp = (len + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+            SmLoadRowChunk(xf, raw, src_row, len, lenp, -__builtin_inff());
+            __bang_argmax(red, xf, lenp);
+            const float row_max = red[0];
+            __bang_sub_scalar(xf, xf, row_max, lenp);
+            for (int i = len; i < lenp; ++i) { xf[i] = -60000.0f; }
+            SmExp(xf, t, p, xf, lenp);
+            for (int i = len; i < lenp; ++i) { xf[i] = 0.0f; }
+            const float row_sum = __bang_sum(xf, lenp);
+            __bang_div(xf, xf, row_sum, lenp);
+            SmStoreRowChunk(dst_row, raw, xf, len, lenp);
+        } else {
+            float row_max = -__builtin_inff();
+            for (int64_t off = 0; off < axis_size; off += SmLargeChunk) {
+                const int64_t rem = axis_size - off;
+                const int len = rem < SmLargeChunk ? static_cast<int>(rem) : static_cast<int>(SmLargeChunk);
+                const int lenp = (len + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+                SmLoadRowChunk(xf, raw, src_row + off, len, lenp, -__builtin_inff());
+                __bang_argmax(red, xf, lenp);
+                row_max = red[0] > row_max ? red[0] : row_max;
+            }
+            float row_sum = 0.0f;
+            for (int64_t off = 0; off < axis_size; off += SmLargeChunk) {
+                const int64_t rem = axis_size - off;
+                const int len = rem < SmLargeChunk ? static_cast<int>(rem) : static_cast<int>(SmLargeChunk);
+                const int lenp = (len + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+                SmLoadRowChunk(xf, raw, src_row + off, len, lenp, -60000.0f);
+                __bang_sub_scalar(xf, xf, row_max, lenp);
+                for (int i = len; i < lenp; ++i) { xf[i] = -60000.0f; }
+                SmExp(xf, t, p, xf, lenp);
+                for (int i = len; i < lenp; ++i) { xf[i] = 0.0f; }
+                row_sum += __bang_sum(xf, lenp);
+            }
+            for (int64_t off = 0; off < axis_size; off += SmLargeChunk) {
+                const int64_t rem = axis_size - off;
+                const int len = rem < SmLargeChunk ? static_cast<int>(rem) : static_cast<int>(SmLargeChunk);
+                const int lenp = (len + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+                SmLoadRowChunk(xf, raw, src_row + off, len, lenp, -60000.0f);
+                __bang_sub_scalar(xf, xf, row_max, lenp);
+                SmExp(xf, t, p, xf, lenp);
+                __bang_div(xf, xf, row_sum, lenp);
+                SmStoreRowChunk(dst_row + off, raw, xf, len, lenp);
+            }
+        }
+    }
+}
+
+template <typename T>
+__mlu_global__ void SmBwdLargeKernel(T *grad_input, const T *grad_output, const T *output, int64_t rows,
+                                     int64_t axis_size) {
+    __nram__ T raw[SmLargePadded];
+    __nram__ float go[SmLargePadded];
+    __nram__ float out[SmLargePadded];
+    __nram__ float prod[SmLargePadded];
+
+    for (int64_t row = taskId; row < rows; row += taskDim) {
+        const T *go_row = grad_output + row * axis_size;
+        const T *out_row = output + row * axis_size;
+        T *gi_row = grad_input + row * axis_size;
+        if (axis_size <= SmLargeChunk) {
+            const int len = static_cast<int>(axis_size);
+            const int lenp = (len + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+            SmLoadRowChunk(go, raw, go_row, len, lenp, 0.0f);
+            SmLoadRowChunk(out, raw, out_row, len, lenp, 0.0f);
+            __bang_mul(prod, go, out, lenp);
+            const float row_sum = __bang_sum(prod, lenp);
+            __bang_sub_scalar(go, go, row_sum, lenp);
+            __bang_mul(go, out, go, lenp);
+            SmStoreRowChunk(gi_row, raw, go, len, lenp);
+        } else {
+            float row_sum = 0.0f;
+            for (int64_t off = 0; off < axis_size; off += SmLargeChunk) {
+                const int64_t rem = axis_size - off;
+                const int len = rem < SmLargeChunk ? static_cast<int>(rem) : static_cast<int>(SmLargeChunk);
+                const int lenp = (len + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+                SmLoadRowChunk(go, raw, go_row + off, len, lenp, 0.0f);
+                SmLoadRowChunk(out, raw, out_row + off, len, lenp, 0.0f);
+                __bang_mul(prod, go, out, lenp);
+                row_sum += __bang_sum(prod, lenp);
+            }
+            for (int64_t off = 0; off < axis_size; off += SmLargeChunk) {
+                const int64_t rem = axis_size - off;
+                const int len = rem < SmLargeChunk ? static_cast<int>(rem) : static_cast<int>(SmLargeChunk);
+                const int lenp = (len + SmAlign16 - 1) / SmAlign16 * SmAlign16;
+                SmLoadRowChunk(go, raw, go_row + off, len, lenp, 0.0f);
+                SmLoadRowChunk(out, raw, out_row + off, len, lenp, 0.0f);
+                __bang_sub_scalar(go, go, row_sum, lenp);
+                __bang_mul(go, out, go, lenp);
+                SmStoreRowChunk(gi_row + off, raw, go, len, lenp);
+            }
+        }
+    }
+}
+
+template <typename T>
+void SmFwdDispatch(void *output, const void *input, int64_t rows, int64_t axis_size, cnrtQueue_t queue) {
+    if (axis_size <= SmSmallMaxAxis) {
+        int64_t r_batch = (SmSmallTileElems / axis_size) / 64 * 64;
+        if (r_batch < 64) {
+            r_batch = 64;
+        }
+        if (r_batch > SmSmallMaxAxis) {
+            r_batch = SmSmallMaxAxis;
+        }
+        SmFwdSmallKernel<T><<<SmGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<T *>(output), static_cast<const T *>(input), rows, axis_size, r_batch);
+    } else {
+        SmFwdLargeKernel<T><<<SmGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<T *>(output),
+                                                                    static_cast<const T *>(input), rows, axis_size);
+    }
+}
+
+template <typename T>
+void SmBwdDispatch(void *grad_input, const void *grad_output, const void *output, int64_t rows, int64_t axis_size,
+                   cnrtQueue_t queue) {
+    if (axis_size <= SmSmallMaxAxis) {
+        int64_t r_batch = (SmSmallTileElems / axis_size) / 64 * 64;
+        if (r_batch < 64) {
+            r_batch = 64;
+        }
+        if (r_batch > SmSmallMaxAxis) {
+            r_batch = SmSmallMaxAxis;
+        }
+        SmBwdSmallKernel<T>
+            <<<SmGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<T *>(grad_input), static_cast<const T *>(grad_output),
+                                                     static_cast<const T *>(output), rows, axis_size, r_batch);
+    } else {
+        SmBwdLargeKernel<T><<<SmGrid(), cnrtFuncTypeBlock, queue>>>(static_cast<T *>(grad_input),
+                                                                    static_cast<const T *>(grad_output),
+                                                                    static_cast<const T *>(output), rows, axis_size);
+    }
+}
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+bool SoftmaxForwardVecLaunch(void *output, const void *input, int64_t outer_size, int64_t axis_size, int64_t inner_size,
+                             MluScalarType type, cnrtQueue_t queue) {
+    if (inner_size != 1 || outer_size <= 0 || axis_size <= 0) {
+        return outer_size == 0 || axis_size == 0;
+    }
+    switch (type) {
+    case MluScalarType::kF32:
+        SmFwdDispatch<float>(output, input, outer_size, axis_size, queue);
+        return true;
+    case MluScalarType::kBF16:
+        SmFwdDispatch<bfloat16_t>(output, input, outer_size, axis_size, queue);
+        return true;
+    case MluScalarType::kF16:
+        SmFwdDispatch<half>(output, input, outer_size, axis_size, queue);
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool SoftmaxBackwardVecLaunch(void *grad_input, const void *grad_output, const void *output, int64_t outer_size,
+                              int64_t axis_size, int64_t inner_size, MluScalarType type, cnrtQueue_t queue) {
+    if (inner_size != 1 || outer_size <= 0 || axis_size <= 0) {
+        return outer_size == 0 || axis_size == 0;
+    }
+    switch (type) {
+    case MluScalarType::kF32:
+        SmBwdDispatch<float>(grad_input, grad_output, output, outer_size, axis_size, queue);
+        return true;
+    case MluScalarType::kBF16:
+        SmBwdDispatch<bfloat16_t>(grad_input, grad_output, output, outer_size, axis_size, queue);
+        return true;
+    case MluScalarType::kF16:
+        SmBwdDispatch<half>(grad_input, grad_output, output, outer_size, axis_size, queue);
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace infini_train::kernels::mlu

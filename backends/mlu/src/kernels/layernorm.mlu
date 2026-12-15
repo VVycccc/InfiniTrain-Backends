@@ -4,9 +4,11 @@
 
 #include <bang.h>
 
+#include "kernels/mlu_fast_path.h"
 #include "kernels/mlu_kernel_api.h"
 
 namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
 using infini_train::kernels::mlu::MluScalarType;
 
 constexpr uint32_t kDefaultTaskCount = 4;
@@ -143,6 +145,11 @@ namespace infini_train::kernels::mlu {
 void LayerNormForwardLaunch(const void *input, const void *weight, const void *bias, float *mean_out, float *rstd_out,
                             void *output, float eps, int64_t num_tokens, int64_t embed_dim, MluScalarType type,
                             cnrtQueue_t queue) {
+    if (FastPathEnabled()
+        && LayerNormForwardVecLaunch(input, weight, bias, mean_out, rstd_out, output, eps, num_tokens, embed_dim, type,
+                                     queue)) {
+        return;
+    }
     MLU_LN_FLOAT_SWITCH(LayerNormForwardTyped, input, weight, bias, mean_out, rstd_out, output, eps, num_tokens,
                         embed_dim, queue)
 }
@@ -150,6 +157,13 @@ void LayerNormForwardLaunch(const void *input, const void *weight, const void *b
 void LayerNormBackwardLaunch(const void *input, const void *grad_output, const float *mean, const float *rstd,
                              const void *weight, void *grad_input, void *grad_weight, void *grad_bias,
                              int64_t num_tokens, int64_t embed_dim, MluScalarType type, cnrtQueue_t queue) {
+    if (FastPathEnabled() && num_tokens > 0 && embed_dim > 0
+        && LayerNormInputGradVecLaunch(input, grad_output, mean, rstd, weight, grad_input, num_tokens, embed_dim, type,
+                                       queue)
+        && LayerNormParameterGradVecLaunch(grad_weight, grad_bias, input, grad_output, mean, rstd, num_tokens,
+                                           embed_dim, type, queue)) {
+        return;
+    }
     MLU_LN_FLOAT_SWITCH(LayerNormBackwardTyped, input, grad_output, mean, rstd, weight, grad_input, grad_weight,
                         grad_bias, num_tokens, embed_dim, queue)
 }

@@ -44,8 +44,20 @@ set(MLU_BACKEND_SOURCES
   src/kernels/routing.cc
   src/kernels/axis.cc
   src/kernels/transform.cc
+  src/kernels/split.cc
+  src/kernels/reduction.cc
+  src/kernels/gather.cc
+  src/kernels/vocab_parallel_cross_entropy.cc
+  src/kernels/concat.cc
   src/kernels/linear.cc
 )
+
+# linear.cc 的 GEMM 目前在主机上算（见该文件头部）。不指定构建类型时它是按 -O0 编译的，而官方 batch 下
+# 主机 GEMM 占了单步的大半时间。这里单独把这一个文件按 -O3 编译并关闭 FMA 收缩：关闭收缩后优化只是把
+# 同样的乘加向量化，k 方向的累加顺序不变，结果与 -O0 逐位一致。
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(src/kernels/linear.cc PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
+endif()
 
 add_library(infini_train_mlu STATIC ${MLU_BACKEND_SOURCES})
 add_library(InfiniTrain::Backend::MLU ALIAS infini_train_mlu)

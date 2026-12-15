@@ -1,0 +1,276 @@
+// cast.mlu 向量路径的独立回归：直接包含生产文件，在同一份设备数据上把 CastVecKernel 与标量 CastKernel 逐位对比，
+// 并确认生产入口 CastLaunch 走的是向量路径、结果相同。
+//
+// 编译并运行（容器内；选一张空闲卡）：
+//   cncc -std=c++17 -o /tmp/cast_vec_test backends/mlu/tests/cast_vec_test.mlu \
+//       -Ibackends/mlu/src/kernels -Ibackends/mlu/src -I"$NEUWARE_HOME/include" -L"$NEUWARE_HOME/lib64" \
+//       -lcnrt -lstdc++ -lm -lpthread
+//   MLU_VISIBLE_DEVICES=<card> /tmp/cast_vec_test [check|bench|all]
+//   MLU_EW_FAST=0 MLU_VISIBLE_DEVICES=<card> /tmp/cast_vec_test check   （开关关闭时 CastLaunch 应与标量版相同）
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <chrono>
+#include <random>
+#include <vector>
+
+#include "cast.mlu"
+
+using infini_train::kernels::mlu::MluScalarType;
+
+#define CK(x)                                                                                                          \
+    do {                                                                                                               \
+        cnrtRet_t _r = (x);                                                                                            \
+        if (_r != cnrtSuccess) {                                                                                       \
+            printf("CNRT error %d at %s:%d: %s\n", (int)_r, __FILE__, __LINE__, #x);                                   \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+
+static cnrtQueue_t g_queue;
+static int g_failures = 0;
+
+static void *DevAlloc(int64_t bytes) {
+    void *p = nullptr;
+    CK(cnrtMalloc(&p, bytes));
+    return p;
+}
+
+static unsigned Bits(const void *p, int bytes) {
+    unsigned v = 0;
+    memcpy(&v, p, bytes);
+    return v;
+}
+
+// 一组数据：标量 kernel、向量 kernel、生产入口 CastLaunch 三者的输出必须逐位相同
+template <typename Tdst, typename Tsrc>
+static void Check(const char *name, const std::vector<uint32_t> &bits_in, MluScalarType dst_type,
+                  MluScalarType src_type) {
+    const int64_t n = static_cast<int64_t>(bits_in.size());
+    const int sb = static_cast<int>(sizeof(Tsrc)), db = static_cast<int>(sizeof(Tdst));
+    std::vector<unsigned char> hin(static_cast<size_t>(n) * sb);
+    for (int64_t i = 0; i < n; ++i) { memcpy(&hin[static_cast<size_t>(i) * sb], &bits_in[i], sb); }
+    void *src = DevAlloc(n * sb);
+    void *d_scalar = DevAlloc(n * db), *d_vec = DevAlloc(n * db), *d_launch = DevAlloc(n * db);
+    CK(cnrtMemcpy(src, hin.data(), n * sb, cnrtMemcpyHostToDev));
+    CastKernel<Tdst, Tsrc>
+        <<<kDim, cnrtFuncTypeBlock, g_queue>>>(static_cast<Tdst *>(d_scalar), static_cast<const Tsrc *>(src), n);
+    CastVecKernel<Tdst, Tsrc>
+        <<<CastVecGrid(), cnrtFuncTypeBlock, g_queue>>>(static_cast<Tdst *>(d_vec), static_cast<const Tsrc *>(src), n);
+    infini_train::kernels::mlu::CastLaunch(d_launch, src, dst_type, src_type, n, g_queue);
+    const cnrtRet_t sync = cnrtQueueSync(g_queue);
+    if (sync != cnrtSuccess) {
+        printf("[ FAIL ] %s n=%lld: queue sync %d\n", name, (long long)n, (int)sync);
+        cnrtGetLastError();
+        ++g_failures;
+    }
+    std::vector<unsigned char> ref(n * db), vec(n * db), lau(n * db);
+    CK(cnrtMemcpy(ref.data(), d_scalar, n * db, cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(vec.data(), d_vec, n * db, cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(lau.data(), d_launch, n * db, cnrtMemcpyDevToHost));
+    int64_t bad_vec = 0, bad_launch = 0, shown = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const bool same_vec = memcmp(&vec[i * db], &ref[i * db], db) == 0;
+        const bool same_launch = memcmp(&lau[i * db], &ref[i * db], db) == 0;
+        bad_vec += !same_vec;
+        bad_launch += !same_launch;
+        if ((!same_vec || !same_launch) && shown++ < 4) {
+            printf("    mismatch at %lld: src=0x%0*x  scalar=0x%0*x  vec=0x%0*x  launch=0x%0*x\n", (long long)i, sb * 2,
+                   bits_in[i], db * 2, Bits(&ref[i * db], db), db * 2, Bits(&vec[i * db], db), db * 2,
+                   Bits(&lau[i * db], db));
+        }
+    }
+    const bool ok = bad_vec == 0 && bad_launch == 0 && sync == cnrtSuccess;
+    g_failures += ok ? 0 : 1;
+    printf("[%s] %-34s n=%9lld | bit diffs vs scalar: vec=%lld launch=%lld\n", ok ? " PASS " : " FAIL ", name,
+           (long long)n, (long long)bad_vec, (long long)bad_launch);
+    cnrtFree(src);
+    cnrtFree(d_scalar);
+    cnrtFree(d_vec);
+    cnrtFree(d_launch);
+}
+
+// 16 位浮点的全部位模式，重复 rep 次
+static std::vector<uint32_t> AllPatterns16(int rep) {
+    std::vector<uint32_t> v;
+    v.reserve(static_cast<size_t>(rep) * 65536);
+    for (int r = 0; r < rep; ++r) {
+        for (uint32_t b = 0; b < 65536; ++b) {
+            v.push_back(((b + static_cast<uint32_t>(r) * 977u) & 0xFFFFu)
+                        | ((b * 31u + static_cast<uint32_t>(r)) << 16));
+        }
+    }
+    return v;
+}
+
+// 16 位随机位模式
+static std::vector<uint32_t> Random16(int64_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> v(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) { v[i] = rng(); }
+    return v;
+}
+
+// 32 位随机位模式（自然覆盖 ±0、非规格化数、inf、各种 NaN）
+static std::vector<uint32_t> Random32(int64_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> v(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) { v[i] = (rng() << 16) ^ rng(); }
+    return v;
+}
+
+// 每个 16 位浮点位模式展开成 float，再配上最容易出舍入差别的低位：恰好一半、一半 ±1、全 1
+static std::vector<uint32_t> NearTies16() {
+    const uint32_t lows[] = {0x0000u, 0x0001u, 0x7FFFu, 0x8000u, 0x8001u, 0xFFFFu};
+    std::vector<uint32_t> v;
+    v.reserve(65536 * 6);
+    for (uint32_t b = 0; b < 65536; ++b) {
+        for (uint32_t low : lows) { v.push_back((b << 16) | low); }
+    }
+    // 最大有限值附近、最小 / 最大规格化与非规格化数、带不同 payload 的 NaN，各自配上容易出舍入差别的低位
+    const uint32_t specials[]
+        = {0x7F7FFFFFu, 0x7F800000u, 0x7F800001u, 0x7FBFFFFFu, 0x7FC00000u, 0x7FC00001u, 0x7FFFFFFFu,
+           0x7F800FFFu, 0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007FFFFFu, 0x00800000u,
+           0x00800001u, 0x003FFFFFu, 0x00400000u, 0x33800000u, 0x33800001u, 0x33807FFFu, 0x33808000u,
+           0x477FE000u, 0x477FE001u, 0x477FFFFFu, 0x47800000u, 0x47800001u, 0x387FC000u, 0x38800000u,
+           0x38800001u, 0x3F808000u, 0x387FC000u, 0x387FFFFFu, 0x38800000u, 0x3BFFF800u, 0x3C000000u,
+           0x3C000200u, 0x477FE000u, 0x477FF000u, 0x3F807FFFu, 0x3F804000u, 0x3F80C000u};
+    for (uint32_t s : specials) {
+        v.push_back(s);
+        for (uint32_t low : lows) {
+            v.push_back((s & 0xFFFF0000u) | low);
+            v.push_back(((s ^ 0x80000000u) & 0xFFFF0000u) | low);
+        }
+    }
+    return v;
+}
+
+// 各个数量级的普通有限数（规格化，正负都有）
+static std::vector<uint32_t> NormalFloats(int64_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> v(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        const uint32_t exp = (rng() % 240u) + 8u;
+        v[i] = ((rng() & 1u) << 31) | (exp << 23) | (rng() & 0x007FFFFFu);
+    }
+    return v;
+}
+
+template <typename Tdst, typename Tsrc>
+static void PairCheck(const char *pair, MluScalarType dst_type, MluScalarType src_type, bool dst_is_16) {
+    const int64_t sizes[]
+        = {1, 3, 63, 64, 65, 127, 128, 129, 4095, 4096, 4097, 16383, 16384, 16385, 32769, 65539, 1000003};
+    if (dst_is_16) { // src 是 float
+        char nm[96];
+        snprintf(nm, sizeof(nm), "%s all patterns x low bits", pair);
+        Check<Tdst, Tsrc>(nm, NearTies16(), dst_type, src_type);
+        snprintf(nm, sizeof(nm), "%s random 32-bit patterns", pair);
+        Check<Tdst, Tsrc>(nm, Random32(4000003, 7u), dst_type, src_type);
+        snprintf(nm, sizeof(nm), "%s normal finite floats", pair);
+        Check<Tdst, Tsrc>(nm, NormalFloats(4000003, 11u), dst_type, src_type);
+        for (int64_t n : sizes) {
+            snprintf(nm, sizeof(nm), "%s random n=%lld", pair, (long long)n);
+            Check<Tdst, Tsrc>(nm, Random32(n, 13u + (unsigned)n), dst_type, src_type);
+        }
+    } else { // src 是 16 位浮点，输入按 16 位取
+        char nm[96];
+        snprintf(nm, sizeof(nm), "%s all 65536 patterns x4", pair);
+        Check<Tdst, Tsrc>(nm, AllPatterns16(4), dst_type, src_type);
+        for (int64_t n : sizes) {
+            snprintf(nm, sizeof(nm), "%s random n=%lld", pair, (long long)n);
+            Check<Tdst, Tsrc>(nm, Random16(n, 17u + (unsigned)n), dst_type, src_type);
+        }
+        snprintf(nm, sizeof(nm), "%s random n=5000003", pair);
+        Check<Tdst, Tsrc>(nm, Random16(5000003, 19u), dst_type, src_type);
+    }
+}
+
+static int RunCheck() {
+    PairCheck<float, bfloat16_t>("f32 <- bf16", MluScalarType::kF32, MluScalarType::kBF16, false);
+    PairCheck<bfloat16_t, float>("bf16 <- f32", MluScalarType::kBF16, MluScalarType::kF32, true);
+    PairCheck<float, half>("f32 <- fp16", MluScalarType::kF32, MluScalarType::kF16, false);
+    PairCheck<half, float>("fp16 <- f32", MluScalarType::kF16, MluScalarType::kF32, true);
+    return g_failures;
+}
+
+template <typename Tdst, typename Tsrc>
+static void Bench(const char *name, int64_t n, MluScalarType dst_type, MluScalarType src_type) {
+    const int sb = static_cast<int>(sizeof(Tsrc)), db = static_cast<int>(sizeof(Tdst));
+    std::vector<uint32_t> bits = Random32(n, 23u);
+    if (sb == 2) {
+        for (int64_t i = 0; i < n; ++i) {
+            bits[i] = (bits[i] & 0x7FFF8000u) | 0x3F800000u; // 有限的普通数
+        }
+    }
+    std::vector<unsigned char> hin(static_cast<size_t>(n) * sb);
+    for (int64_t i = 0; i < n; ++i) { memcpy(&hin[static_cast<size_t>(i) * sb], &bits[i], sb); }
+    void *src = DevAlloc(n * sb);
+    void *d_scalar = DevAlloc(n * db), *d_vec = DevAlloc(n * db);
+    CK(cnrtMemcpy(src, hin.data(), n * sb, cnrtMemcpyHostToDev));
+    auto t0 = std::chrono::steady_clock::now();
+    CastVecKernel<Tdst, Tsrc>
+        <<<CastVecGrid(), cnrtFuncTypeBlock, g_queue>>>(static_cast<Tdst *>(d_vec), static_cast<const Tsrc *>(src), n);
+    CK(cnrtQueueSync(g_queue));
+    const double vec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // 标量版约 0.7 us/元素：最大的那档要跑 3 分钟，超过单卡 DP8 的 logits 规模就只测向量版
+    const bool with_scalar = n <= 640LL * 50304;
+    double scalar_s = 0;
+    bool same = true;
+    std::vector<unsigned char> ref(static_cast<size_t>(n) * db), vec(static_cast<size_t>(n) * db);
+    if (with_scalar) {
+        t0 = std::chrono::steady_clock::now();
+        CastKernel<Tdst, Tsrc>
+            <<<kDim, cnrtFuncTypeBlock, g_queue>>>(static_cast<Tdst *>(d_scalar), static_cast<const Tsrc *>(src), n);
+        CK(cnrtQueueSync(g_queue));
+        scalar_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CK(cnrtMemcpy(ref.data(), d_scalar, n * db, cnrtMemcpyDevToHost));
+    }
+    CK(cnrtMemcpy(vec.data(), d_vec, n * db, cnrtMemcpyDevToHost));
+    if (with_scalar) {
+        same = memcmp(ref.data(), vec.data(), static_cast<size_t>(n) * db) == 0;
+    }
+    if (with_scalar) {
+        printf("%-12s n=%10lld | scalar %9.3f s (%.3f G elem/s) | vec %9.3f s (%.3f G elem/s) | speedup %6.0fx | %s\n",
+               name, (long long)n, scalar_s, n / scalar_s / 1e9, vec_s, n / vec_s / 1e9, scalar_s / vec_s,
+               same ? "identical" : "DIFFER");
+    } else {
+        printf("%-12s n=%10lld | scalar      (not run)             | vec %9.3f s (%.3f G elem/s)\n", name, (long long)n,
+               vec_s, n / vec_s / 1e9);
+    }
+    g_failures += same ? 0 : 1;
+    cnrtFree(src);
+    cnrtFree(d_scalar);
+    cnrtFree(d_vec);
+}
+
+static int RunBench() {
+    const int64_t per_rank_dp8 = 640LL * 50304; // DP8、batch 10 时每张卡的 logits
+    const int64_t single_b80 = 5120LL * 50304;  // 单卡 batch 80 的 logits
+    Bench<float, bfloat16_t>("f32 <- bf16", per_rank_dp8, MluScalarType::kF32, MluScalarType::kBF16);
+    Bench<float, bfloat16_t>("f32 <- bf16", single_b80, MluScalarType::kF32, MluScalarType::kBF16);
+    Bench<bfloat16_t, float>("bf16 <- f32", single_b80, MluScalarType::kBF16, MluScalarType::kF32);
+    Bench<float, half>("f32 <- fp16", per_rank_dp8, MluScalarType::kF32, MluScalarType::kF16);
+    return g_failures;
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    const char *mode = argc > 1 ? argv[1] : "check";
+    CK(cnrtSetDevice(0));
+    CK(cnrtQueueCreate(&g_queue));
+    printf("fast path %s\n", infini_train::kernels::mlu::FastPathEnabled() ? "ON (CastLaunch uses the vector kernel)"
+                                                                           : "OFF (CastLaunch uses the scalar kernel)");
+    int failures = 0;
+    if (strcmp(mode, "bench") == 0) {
+        failures = RunBench();
+    } else if (strcmp(mode, "all") == 0) {
+        failures = RunCheck() + RunBench();
+    } else {
+        failures = RunCheck();
+    }
+    printf("cast vec check: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    CK(cnrtQueueDestroy(g_queue));
+    return failures == 0 ? 0 : 1;
+}

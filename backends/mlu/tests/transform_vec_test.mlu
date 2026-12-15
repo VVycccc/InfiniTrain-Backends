@@ -1,0 +1,436 @@
+// transform_vec.mlu 的独立回归：直接包含两个生产文件，与 transform.mlu 的标量 kernel 逐字节对比
+// （转置 / 切片是纯数据移动，对任何类型都必须逐字节一致）。测的就是同一份 kernel。
+//
+// 编译并运行（容器内；选一张空闲卡）：
+//   cncc -std=c++17 -o /tmp/transform_vec_test backends/mlu/tests/transform_vec_test.mlu \
+//       -Ibackends/mlu/src/kernels -Ibackends/mlu/src -I"$NEUWARE_HOME/include" -L"$NEUWARE_HOME/lib64" \
+//       -lcnrt -lstdc++ -lm -lpthread
+//   MLU_VISIBLE_DEVICES=<card> /tmp/transform_vec_test [check|bench|all] [float|int64|int16|uint8|half]
+// 第二个参数给定时只跑这一种类型，并逐用例打印。
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+#include "transform.mlu"
+#include "transform_vec.mlu"
+
+#define CK(x)                                                                                                          \
+    do {                                                                                                               \
+        cnrtRet_t _r = (x);                                                                                            \
+        if (_r != cnrtSuccess) {                                                                                       \
+            printf("CNRT error %d at %s:%d: %s\n", (int)_r, __FILE__, __LINE__, #x);                                   \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
+
+using infini_train::kernels::mlu::MluIndexMeta;
+
+static cnrtQueue_t g_queue;
+
+static void *DevAlloc(int64_t bytes) {
+    void *p = nullptr;
+    CK(cnrtMalloc(&p, bytes));
+    return p;
+}
+
+static std::vector<int64_t> Strides(const std::vector<int64_t> &dims) {
+    std::vector<int64_t> s(dims.size(), 1);
+    for (int d = static_cast<int>(dims.size()) - 2; d >= 0; --d) { s[d] = s[d + 1] * dims[d + 1]; }
+    return s;
+}
+
+static int64_t Numel(const std::vector<int64_t> &dims) {
+    int64_t n = 1;
+    for (int64_t d : dims) { n *= d; }
+    return n;
+}
+
+// 与 transform.cc 的 TransposeForward 相同：dims 不填，只填输入 / 输出的连续步长
+static MluIndexMeta MakeTransMeta(const std::vector<int64_t> &in_dims, int64_t d0, int64_t d1) {
+    MluIndexMeta m{};
+    m.ndim = static_cast<int32_t>(in_dims.size());
+    std::vector<int64_t> out_dims = in_dims;
+    std::swap(out_dims[d0], out_dims[d1]);
+    const auto is = Strides(in_dims), os = Strides(out_dims);
+    for (size_t d = 0; d < in_dims.size(); ++d) {
+        m.in_strides[d] = is[d];
+        m.out_strides[d] = os[d];
+    }
+    return m;
+}
+
+// 与 transform.cc 的 MakeSliceMeta 相同
+static MluIndexMeta MakeSliceMeta(const std::vector<int64_t> &in_dims, const std::vector<int64_t> &new_dims,
+                                  const std::vector<int64_t> &starts, const std::vector<int64_t> &steps) {
+    MluIndexMeta m{};
+    m.ndim = static_cast<int32_t>(in_dims.size());
+    const auto is = Strides(in_dims), os = Strides(new_dims);
+    for (size_t d = 0; d < in_dims.size(); ++d) {
+        m.dims[d] = new_dims[d];
+        m.in_strides[d] = is[d];
+        m.out_strides[d] = os[d];
+        m.starts[d] = starts[d];
+        m.steps[d] = steps[d];
+    }
+    return m;
+}
+
+static void FillBytes(std::vector<uint8_t> &v, unsigned seed) {
+    uint32_t x = seed * 2654435761u + 1u;
+    for (size_t i = 0; i < v.size(); ++i) {
+        x = x * 1664525u + 1013904223u;
+        v[i] = static_cast<uint8_t>(x >> 24);
+    }
+}
+
+// 不一致字节的个数；全一致时 first 为 -1
+static int64_t FirstDiff(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, int64_t *count) {
+    *count = 0;
+    int64_t first = -1;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) {
+            ++*count;
+            if (first < 0) {
+                first = static_cast<int64_t>(i);
+            }
+        }
+    }
+    return first;
+}
+
+static void Hex(const uint8_t *p, int n) {
+    for (int k = 0; k < n; ++k) { printf(" %02x", p[k]); }
+}
+
+struct TransCase {
+    const char *name;
+    std::vector<int64_t> dims;
+    int64_t d0, d1;
+    bool fallback; // 预期不走向量路径
+};
+struct SliceCase {
+    const char *name;
+    std::vector<int64_t> in_dims;
+    std::vector<int64_t> starts, counts, steps;
+    bool fallback;
+};
+
+static const std::vector<TransCase> &TransCases() {
+    static const std::vector<TransCase> cases = {
+        {"B,S,H,hd -> B,H,S,hd", {40, 32, 12, 64}, 1, 2, false},
+        {"B,H,S,S swap last two", {40, 12, 64, 64}, 2, 3, false},
+        {"B,H,S,S swap last two (small)", {2, 3, 64, 64}, 2, 3, false},
+        {"2D 5x7", {5, 7}, 0, 1, false},
+        {"5D swap 0,4", {3, 5, 7, 11, 13}, 0, 4, false},
+        {"5D swap 1,3", {3, 5, 7, 11, 13}, 1, 3, false},
+        {"3D with size-1 dim", {2, 1, 7}, 0, 1, false},
+        {"4D size-1 dims", {1, 9, 1, 4}, 1, 3, false},
+        {"mid dims, odd sizes", {7, 257, 3, 129}, 1, 3, false},
+        {"atom 65, row tiling", {2, 1024, 65}, 1, 2, false},
+        {"5D swap 0,3", {6, 5, 4, 3, 2}, 0, 3, false},
+        {"reversed dims (2,1)", {40, 32, 12, 64}, 2, 1, false},
+        {"3D swap 0,2, both tiled", {2, 129, 257}, 0, 2, false},
+        {"atom larger than tile", {3, 4, 20000}, 0, 1, true},
+        {"same dim", {3, 4, 5}, 0, 0, true},
+        {"1-D", {64}, 0, 0, true},
+    };
+    return cases;
+}
+
+static const std::vector<SliceCase> &SliceCases() {
+    static const std::vector<SliceCase> cases = {
+        {"qkv: last dim [768:1536)", {40, 32, 2304}, {0, 0, 768}, {40, 32, 768}, {1, 1, 1}, false},
+        {"dim1 [5:13)", {40, 32, 2304}, {0, 5, 0}, {40, 8, 2304}, {1, 1, 1}, false},
+        {"step 2 on dim0", {40, 32, 2304}, {3, 0, 0}, {19, 32, 2304}, {2, 1, 1}, false},
+        {"last dim step 2", {40, 32, 2304}, {0, 0, 0}, {40, 32, 1152}, {1, 1, 2}, true},
+        {"4D mixed", {3, 5, 7, 11}, {1, 0, 2, 0}, {1, 3, 3, 11}, {1, 2, 1, 1}, false},
+        {"2D columns", {7, 13}, {0, 3}, {7, 6}, {1, 1}, false},
+        {"row length 1", {5, 4, 3}, {0, 0, 1}, {5, 4, 1}, {1, 1, 1}, false},
+        {"long rows (chunked)", {2, 3, 20000}, {0, 0, 100}, {2, 3, 19800}, {1, 1, 1}, false},
+        {"empty", {4, 6}, {0, 0}, {4, 0}, {1, 1}, true},
+        {"full", {3, 5, 7}, {0, 0, 0}, {3, 5, 7}, {1, 1, 1}, false},
+    };
+    return cases;
+}
+
+static const char *TypeName(int bytes) {
+    return bytes == 8 ? "int64" : bytes == 4 ? "float" : bytes == 2 ? "16-bit" : "8-bit";
+}
+
+template <typename T> static int RunTranspose(const TransCase &c, bool report) {
+    const int64_t n = Numel(c.dims);
+    const size_t bytes = static_cast<size_t>(n) * sizeof(T);
+    std::vector<uint8_t> hin(bytes), got(bytes), ref(bytes);
+    FillBytes(hin, 7u + (unsigned)n + (unsigned)c.d0 * 3u);
+    void *din = DevAlloc(bytes), *dout = DevAlloc(bytes), *dref = DevAlloc(bytes);
+    CK(cnrtMemcpy(din, hin.data(), bytes, cnrtMemcpyHostToDev));
+    const MluIndexMeta meta = MakeTransMeta(c.dims, c.d0, c.d1);
+    cnrtNotifier_t n0, n1, n2;
+    CK(cnrtNotifierCreate(&n0));
+    CK(cnrtNotifierCreate(&n1));
+    CK(cnrtNotifierCreate(&n2));
+    CK(cnrtPlaceNotifier(n0, g_queue));
+    TransposeKernel<T><<<kDim, cnrtFuncTypeBlock, g_queue>>>(static_cast<const T *>(din), static_cast<T *>(dref), meta,
+                                                             c.d0, c.d1, n);
+    CK(cnrtPlaceNotifier(n1, g_queue));
+    const bool handled
+        = infini_train::kernels::mlu::TransposeVecLaunch(din, dout, meta, c.d0, c.d1, n, sizeof(T), g_queue);
+    CK(cnrtPlaceNotifier(n2, g_queue));
+    const cnrtRet_t sync = cnrtQueueSync(g_queue);
+    if (sync != cnrtSuccess) {
+        printf("VEC KERNEL FAILED: %s cnrtQueueSync %d\n", c.name, (int)sync);
+        cnrtGetLastError();
+    }
+    CK(cnrtMemcpy(ref.data(), dref, bytes, cnrtMemcpyDevToHost));
+    CK(cnrtMemcpy(got.data(), dout, bytes, cnrtMemcpyDevToHost));
+    float s_us = 0, v_us = 0;
+    CK(cnrtNotifierDuration(n0, n1, &s_us));
+    CK(cnrtNotifierDuration(n1, n2, &v_us));
+    cnrtNotifierDestroy(n0);
+    cnrtNotifierDestroy(n1);
+    cnrtNotifierDestroy(n2);
+    cnrtFree(din);
+    cnrtFree(dout);
+    cnrtFree(dref);
+    // 基准是主机上算出的期望结果（纯数据移动）。标量 kernel 的结果只作参考：实测它搬运 8 字节类型时只保留低 48 位
+    std::vector<uint8_t> exp(bytes);
+    const int esz = static_cast<int>(sizeof(T));
+    const int lo = static_cast<int>(std::min(c.d0, c.d1)), hi = static_cast<int>(std::max(c.d0, c.d1));
+    for (int64_t idx = 0; idx < n; ++idx) {
+        // 输出第 lo 位上是原来的第 hi 维，输出第 hi 位上是原来的第 lo 维
+        int64_t in_flat = (idx / meta.out_strides[lo]) % c.dims[hi] * meta.in_strides[hi]
+                        + (idx / meta.out_strides[hi]) % c.dims[lo] * meta.in_strides[lo];
+        for (int d = 0; d < meta.ndim; ++d) {
+            if (d != lo && d != hi) {
+                in_flat += (idx / meta.out_strides[d]) % c.dims[d] * meta.in_strides[d];
+            }
+        }
+        memcpy(&exp[idx * esz], &hin[in_flat * esz], esz);
+    }
+    int64_t bad = 0, scalar_bad = 0;
+    const int64_t first = c.fallback ? -1 : FirstDiff(got, exp, &bad);
+    const int64_t scalar_first = c.fallback ? -1 : FirstDiff(ref, exp, &scalar_bad);
+    const bool ok = (handled == !c.fallback) && (c.fallback || first < 0) && sync == cnrtSuccess;
+    if (!ok || report || scalar_first >= 0) {
+        printf("[%s] transpose %-34s %-6s n=%8lld | handled=%d (expected %d) vec-vs-host byte diffs=%lld first=%lld | "
+               "scalar %9.0f us "
+               " vec %7.0f us",
+               ok ? " PASS " : " FAIL ", c.name, TypeName(esz), (long long)n, handled ? 1 : 0, c.fallback ? 0 : 1, bad,
+               (long long)first, s_us, v_us);
+        if (scalar_first >= 0) {
+            printf(" | NOTE scalar kernel vs host: %lld bytes differ (first=%lld)", scalar_bad,
+                   (long long)scalar_first);
+        }
+        printf("\n");
+        if (!ok && first >= 0) {
+            int64_t off = first / esz, coord[8] = {0};
+            for (int d = 0; d < meta.ndim; ++d) {
+                coord[d] = off / meta.out_strides[d];
+                off %= meta.out_strides[d];
+            }
+            printf("        first differing output element %lld, out coords", (long long)(first / esz));
+            for (int d = 0; d < meta.ndim; ++d) { printf(" %lld", (long long)coord[d]); }
+            printf(" : got");
+            Hex(&got[first - first % esz], esz);
+            printf(" expected");
+            Hex(&exp[first - first % esz], esz);
+            printf("\n");
+        }
+    }
+    return ok ? 0 : 1;
+}
+
+template <typename T> static int RunSlice(const SliceCase &c, bool report) {
+    const int64_t nd = static_cast<int64_t>(c.in_dims.size());
+    std::vector<int64_t> new_dims(nd);
+    for (int64_t d = 0; d < nd; ++d) { new_dims[d] = c.counts[d]; }
+    const int64_t n = Numel(new_dims), n_in = Numel(c.in_dims);
+    const size_t bytes = static_cast<size_t>(n) * sizeof(T), bytes_in = static_cast<size_t>(n_in) * sizeof(T);
+    std::vector<uint8_t> hin(bytes_in), hg(bytes), got(bytes_in), ref(bytes_in), got_f(bytes), ref_f(bytes);
+    FillBytes(hin, 17u + (unsigned)n_in);
+    FillBytes(hg, 29u + (unsigned)n);
+    void *din = DevAlloc(bytes_in), *dg = DevAlloc(bytes), *dgi = DevAlloc(bytes_in), *dout = DevAlloc(bytes);
+    void *dref_gi = DevAlloc(bytes_in), *dref_out = DevAlloc(bytes);
+    CK(cnrtMemcpy(din, hin.data(), bytes_in, cnrtMemcpyHostToDev));
+    CK(cnrtMemcpy(dg, hg.data(), bytes, cnrtMemcpyHostToDev));
+    const MluIndexMeta meta = MakeSliceMeta(c.in_dims, new_dims, c.starts, c.steps);
+    bool handled_f = false, handled_b = false;
+    float s_us = 0, v_us = 0;
+    if (n > 0) {
+        cnrtNotifier_t n0, n1, n2;
+        CK(cnrtNotifierCreate(&n0));
+        CK(cnrtNotifierCreate(&n1));
+        CK(cnrtNotifierCreate(&n2));
+        CK(cnrtMemset(dref_gi, 0, bytes_in));
+        CK(cnrtMemset(dgi, 0, bytes_in));
+        CK(cnrtPlaceNotifier(n0, g_queue));
+        SliceForwardKernel<T>
+            <<<kDim, cnrtFuncTypeBlock, g_queue>>>(static_cast<const T *>(din), static_cast<T *>(dref_out), meta, n);
+        CK(cnrtPlaceNotifier(n1, g_queue));
+        handled_f = infini_train::kernels::mlu::SliceForwardVecLaunch(din, dout, meta, n, sizeof(T), g_queue);
+        CK(cnrtPlaceNotifier(n2, g_queue));
+        SliceBackwardKernel<T>
+            <<<kDim, cnrtFuncTypeBlock, g_queue>>>(static_cast<const T *>(dg), static_cast<T *>(dref_gi), meta, n);
+        handled_b = infini_train::kernels::mlu::SliceBackwardVecLaunch(dg, dgi, meta, n, sizeof(T), g_queue);
+        CK(cnrtQueueSync(g_queue));
+        CK(cnrtNotifierDuration(n0, n1, &s_us));
+        CK(cnrtNotifierDuration(n1, n2, &v_us));
+        cnrtNotifierDestroy(n0);
+        cnrtNotifierDestroy(n1);
+        cnrtNotifierDestroy(n2);
+        CK(cnrtMemcpy(ref_f.data(), dref_out, bytes, cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(ref.data(), dref_gi, bytes_in, cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(got_f.data(), dout, bytes, cnrtMemcpyDevToHost));
+        CK(cnrtMemcpy(got.data(), dgi, bytes_in, cnrtMemcpyDevToHost));
+    } else {
+        handled_f = infini_train::kernels::mlu::SliceForwardVecLaunch(din, dout, meta, n, sizeof(T), g_queue);
+        handled_b = infini_train::kernels::mlu::SliceBackwardVecLaunch(dg, dgi, meta, n, sizeof(T), g_queue);
+    }
+    cnrtFree(din);
+    cnrtFree(dg);
+    cnrtFree(dgi);
+    cnrtFree(dout);
+    cnrtFree(dref_gi);
+    cnrtFree(dref_out);
+    // 基准是主机上算出的期望结果：第 r 行第 j 列 out[r·row_elems + j] = in[base(r) + j]；
+    // 反向 grad_input 先清零，再让 grad_input[base(r) + j] = grad_out[r·row_elems + j]
+    const int esz = static_cast<int>(sizeof(T));
+    const auto in_str = Strides(c.in_dims);
+    const int64_t row_elems = new_dims[nd - 1];
+    const int64_t num_rows = n > 0 ? n / row_elems : 0;
+    std::vector<uint8_t> exp_f(bytes), exp_b(bytes_in, 0);
+    std::vector<int64_t> base_of(num_rows);
+    for (int64_t r = 0; r < num_rows; ++r) {
+        int64_t idx = r, base = c.starts[nd - 1] * in_str[nd - 1];
+        for (int64_t d = nd - 2; d >= 0; --d) {
+            const int64_t coord = idx % new_dims[d];
+            idx /= new_dims[d];
+            base += (c.starts[d] + coord * c.steps[d]) * in_str[d];
+        }
+        base_of[r] = base;
+        for (int64_t j = 0; j < row_elems; ++j) {
+            memcpy(&exp_f[(r * row_elems + j) * esz], &hin[(base + j) * esz], esz);
+            memcpy(&exp_b[(base + j) * esz], &hg[(r * row_elems + j) * esz], esz);
+        }
+    }
+    int64_t bad_f = 0, bad_b = 0, s_bad_f = 0, s_bad_b = 0;
+    const int64_t ff = FirstDiff(got_f, exp_f, &bad_f), fb = FirstDiff(got, exp_b, &bad_b);
+    const int64_t sff = (n > 0 && !c.fallback) ? FirstDiff(ref_f, exp_f, &s_bad_f) : -1;
+    const int64_t sfb = (n > 0 && !c.fallback) ? FirstDiff(ref, exp_b, &s_bad_b) : -1;
+    const bool ok = handled_f == !c.fallback && handled_b == !c.fallback && (c.fallback || (ff < 0 && fb < 0));
+    if (!ok || report || sff >= 0 || sfb >= 0) {
+        printf("[%s] slice     %-34s %-6s n=%8lld | handled=%d (expected %d) vec-vs-host byte diffs fwd=%lld bwd=%lld "
+               "| scalar fwd %9.0f us "
+               " vec fwd %7.0f us",
+               ok ? " PASS " : " FAIL ", c.name, TypeName(esz), (long long)n, handled_f ? 1 : 0, c.fallback ? 0 : 1,
+               bad_f, bad_b, s_us, v_us);
+        if (sff >= 0 || sfb >= 0) {
+            printf(" | NOTE scalar kernel vs host: fwd %lld, bwd %lld bytes differ", s_bad_f, s_bad_b);
+        }
+        printf("\n");
+    }
+    if (!ok && (ff >= 0 || fb >= 0) && n <= 64) {
+        int dumped = 0;
+        for (int64_t e = ff >= 0 ? ff / esz : 0; e < n && dumped < 6 && ff >= 0; ++e) {
+            if (memcmp(&got_f[e * esz], &exp_f[e * esz], esz) == 0) {
+                continue;
+            }
+            printf("        fwd elem %lld (row %lld, base=%lld): got", (long long)e, (long long)(e / row_elems),
+                   (long long)base_of[e / row_elems]);
+            Hex(&got_f[e * esz], esz);
+            printf(" expected");
+            Hex(&exp_f[e * esz], esz);
+            printf("\n");
+            ++dumped;
+        }
+        dumped = 0;
+        for (int64_t b = fb >= 0 ? fb / esz : 0; b < n_in && dumped < 6 && fb >= 0; ++b) {
+            if (memcmp(&got[b * esz], &exp_b[b * esz], esz) == 0) {
+                continue;
+            }
+            printf("        bwd grad_input[%lld]: got", (long long)b);
+            Hex(&got[b * esz], esz);
+            printf(" expected");
+            Hex(&exp_b[b * esz], esz);
+            printf("\n");
+            ++dumped;
+        }
+    }
+    return ok ? 0 : 1;
+}
+
+template <typename T> static int RunAll(bool report) {
+    int f = 0;
+    for (const auto &c : TransCases()) { f += RunTranspose<T>(c, report); }
+    for (const auto &c : SliceCases()) { f += RunSlice<T>(c, report); }
+    return f;
+}
+
+static int Check(const char *only) {
+    if (!strcmp(only, "float")) {
+        return RunAll<float>(true);
+    }
+    if (!strcmp(only, "int64")) {
+        return RunAll<int64_t>(true);
+    }
+    if (!strcmp(only, "int16")) {
+        return RunAll<int16_t>(true);
+    }
+    if (!strcmp(only, "uint8")) {
+        return RunAll<uint8_t>(true);
+    }
+    if (!strcmp(only, "half")) {
+        return RunAll<half>(true);
+    }
+    int failures = 0;
+    const int fl = RunAll<float>(false);
+    const int i64 = RunAll<int64_t>(false);
+    const int i16 = RunAll<int16_t>(false);
+    const int u8 = RunAll<uint8_t>(false);
+    // int32 / half / bfloat16 与 float / int16 共用同一按字节宽度的代码路径，各抽查几个用例
+    int misc = 0;
+    misc += RunTranspose<int32_t>(TransCases()[3], false);
+    misc += RunSlice<int32_t>(SliceCases()[4], false);
+    misc += RunSlice<int32_t>(SliceCases()[7], false);
+    misc += RunTranspose<half>(TransCases()[1], false);
+    misc += RunSlice<half>(SliceCases()[0], false);
+    misc += RunTranspose<bfloat16_t>(TransCases()[9], false);
+    misc += RunSlice<bfloat16_t>(SliceCases()[7], false);
+    failures = fl + i64 + i16 + u8 + misc;
+    printf("transform check: float %d failures | int64 %d | int16 %d | uint8 %d | int32/half/bf16 %d -> %s (%d "
+           "failures)\n",
+           fl, i64, i16, u8, misc, failures == 0 ? "PASS" : "FAIL", failures);
+    return failures;
+}
+
+// 官方 batch 40 下 GPT-2（TP + SP）每层出现的形状
+static void Bench() {
+    RunTranspose<float>({"B,S,H,hd -> B,H,S,hd (SP)", {40, 32, 12, 64}, 1, 2, false}, true);
+    RunTranspose<float>({"B,H,S,S swap last two (SP)", {40, 12, 64, 64}, 2, 3, false}, true);
+    RunTranspose<float>({"B,S,H,hd -> B,H,S,hd", {40, 64, 12, 64}, 1, 2, false}, true);
+    RunTranspose<float>({"B,H,S,S swap last two", {40, 12, 64, 64}, 2, 3, false}, true);
+    RunSlice<float>({"qkv: last dim [768:1536)", {40, 32, 2304}, {0, 0, 768}, {40, 32, 768}, {1, 1, 1}, false}, true);
+    RunSlice<float>({"qkv: last dim [1536:2304)", {40, 32, 2304}, {0, 0, 1536}, {40, 32, 768}, {1, 1, 1}, false}, true);
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    CK(cnrtSetDevice(0));
+    CK(cnrtQueueCreate(&g_queue));
+    const char *mode = argc > 1 ? argv[1] : "all";
+    const char *only = argc > 2 ? argv[2] : "";
+    int rc = 0;
+    if (!strcmp(mode, "all") || !strcmp(mode, "check")) {
+        rc |= Check(only);
+    }
+    if (!strcmp(mode, "all") || !strcmp(mode, "bench")) {
+        Bench();
+    }
+    CK(cnrtQueueDestroy(g_queue));
+    return rc;
+}

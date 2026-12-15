@@ -1,0 +1,184 @@
+// Max/Min 前向反向：沿 dim 求最值（dim 前后各维折叠成 N/W，该维为 H 的按行扫描）。
+// 纯 BANG C kernel + 启动器（cncc 编译，只允许 C++11 级别语法，不含框架头）。
+// 框架集成见同目录 reduction.cc；语义对应上游 src/kernels/cpu/reduction.cc——
+// backward 用严格比较重放找首个 argmax（tie 时梯度归最早出现的元素），与 CPU 一致。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_fast_path.h"
+#include "kernels/mlu_kernel_api.h"
+
+namespace infini_train::kernels::mlu {
+namespace {
+using infini_train::kernels::mlu::FastPathEnabled;
+
+// 启动配置与 transform.mlu 同一机制：cnrtFuncTypeBlock + {4,4,1} 共 16 task，
+// 按 (n,w) 线号 taskId 步进 taskDim 分片；每条 H 长度线由单个 task 串行扫描。
+const cnrtDim3_t kReduceDim = {4, 4, 1};
+
+template <typename T> __mlu_global__ void MaxForwardKernel(const T *input, T *output, int64_t H, int64_t n_lines) {
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const T *line = input + i * H;
+        T best = line[0];
+        for (int64_t h = 1; h < H; ++h) { best = line[h] > best ? line[h] : best; }
+        output[i] = best;
+    }
+}
+
+template <typename T> __mlu_global__ void MinForwardKernel(const T *input, T *output, int64_t H, int64_t n_lines) {
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const T *line = input + i * H;
+        T best = line[0];
+        for (int64_t h = 1; h < H; ++h) { best = line[h] < best ? line[h] : best; }
+        output[i] = best;
+    }
+}
+
+// 首个 argmax 的位置拿全部梯度，其余清 0（整行覆盖写，无需预先 Fill）
+template <typename T>
+__mlu_global__ void MaxBackwardKernel(const T *input, const T *grad_output, T *grad_input, int64_t H, int64_t n_lines) {
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const T *line = input + i * H;
+        T best = line[0];
+        int64_t arg = 0;
+        for (int64_t h = 1; h < H; ++h) {
+            if (line[h] > best) {
+                best = line[h];
+                arg = h;
+            }
+        }
+        T *out_line = grad_input + i * H;
+        for (int64_t h = 0; h < H; ++h) { out_line[h] = (h == arg) ? grad_output[i] : static_cast<T>(0); }
+    }
+}
+
+template <typename T>
+__mlu_global__ void MinBackwardKernel(const T *input, const T *grad_output, T *grad_input, int64_t H, int64_t n_lines) {
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const T *line = input + i * H;
+        T best = line[0];
+        int64_t arg = 0;
+        for (int64_t h = 1; h < H; ++h) {
+            if (line[h] < best) {
+                best = line[h];
+                arg = h;
+            }
+        }
+        T *out_line = grad_input + i * H;
+        for (int64_t h = 0; h < H; ++h) { out_line[h] = (h == arg) ? grad_output[i] : static_cast<T>(0); }
+    }
+}
+
+template <typename T>
+void MaxForwardTyped(const void *input, void *output, int64_t H, int64_t n_lines, cnrtQueue_t queue) {
+    MaxForwardKernel<T>
+        <<<kReduceDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input), static_cast<T *>(output), H, n_lines);
+}
+
+template <typename T>
+void MinForwardTyped(const void *input, void *output, int64_t H, int64_t n_lines, cnrtQueue_t queue) {
+    MinForwardKernel<T>
+        <<<kReduceDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input), static_cast<T *>(output), H, n_lines);
+}
+
+template <typename T>
+void MaxBackwardTyped(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
+                      cnrtQueue_t queue) {
+    MaxBackwardKernel<T><<<kReduceDim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<const T *>(input), static_cast<const T *>(grad_output), static_cast<T *>(grad_input), H, n_lines);
+}
+
+template <typename T>
+void MinBackwardTyped(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
+                      cnrtQueue_t queue) {
+    MinBackwardKernel<T><<<kReduceDim, cnrtFuncTypeBlock, queue>>>(
+        static_cast<const T *>(input), static_cast<const T *>(grad_output), static_cast<T *>(grad_input), H, n_lines);
+}
+
+// 沿 dim 求和/均值：float 累加后一次舍入回 T（16 位类型标准做法）
+template <typename T>
+__mlu_global__ void SumForwardKernel(const T *input, T *output, int64_t H, int64_t n_lines, int is_mean) {
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const T *line = input + i * H;
+        float acc = 0.0f;
+        for (int64_t h = 0; h < H; ++h) { acc += static_cast<float>(line[h]); }
+        output[i] = static_cast<T>(is_mean ? acc / static_cast<float>(H) : acc);
+    }
+}
+
+// backward：grad 广播到该维所有位置（mean 时逐份 g/H）
+template <typename T>
+__mlu_global__ void SumBackwardKernel(const T *grad_output, T *grad_input, int64_t H, int64_t n_lines, int is_mean) {
+    for (int64_t i = taskId; i < n_lines; i += taskDim) {
+        const float g = static_cast<float>(grad_output[i]);
+        const T v = static_cast<T>(is_mean ? g / static_cast<float>(H) : g);
+        T *out_line = grad_input + i * H;
+        for (int64_t h = 0; h < H; ++h) { out_line[h] = v; }
+    }
+}
+
+template <typename T>
+void SumForwardTyped(const void *input, void *output, int64_t H, int64_t n_lines, int is_mean, cnrtQueue_t queue) {
+    SumForwardKernel<T><<<kReduceDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(input),
+                                                                  static_cast<T *>(output), H, n_lines, is_mean);
+}
+
+template <typename T>
+void SumBackwardTyped(const void *grad_output, void *grad_input, int64_t H, int64_t n_lines, int is_mean,
+                      cnrtQueue_t queue) {
+    SumBackwardKernel<T><<<kReduceDim, cnrtFuncTypeBlock, queue>>>(static_cast<const T *>(grad_output),
+                                                                   static_cast<T *>(grad_input), H, n_lines, is_mean);
+}
+
+// 浮点三型分发（与 elementwise.mlu 的 MLU_EW_FLOAT_SWITCH 同形；kBool/kF64 不参与）
+#define MLU_REDUCTION_FLOAT_SWITCH(fn, ...)                                                                            \
+    switch (type) {                                                                                                    \
+    case MluScalarType::kF16:                                                                                          \
+        fn<half>(__VA_ARGS__);                                                                                         \
+        return;                                                                                                        \
+    case MluScalarType::kBF16:                                                                                         \
+        fn<bfloat16_t>(__VA_ARGS__);                                                                                   \
+        return;                                                                                                        \
+    case MluScalarType::kF32:                                                                                          \
+        fn<float>(__VA_ARGS__);                                                                                        \
+        return;                                                                                                        \
+    }
+} // namespace
+
+void MaxForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
+                      cnrtQueue_t queue) {
+    if (FastPathEnabled() && MaxForwardVecLaunch(input, output, H, n_lines, type, queue)) {
+        return;
+    }
+    MLU_REDUCTION_FLOAT_SWITCH(MaxForwardTyped, input, output, H, n_lines, queue)
+}
+
+void MinForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
+                      cnrtQueue_t queue) {
+    MLU_REDUCTION_FLOAT_SWITCH(MinForwardTyped, input, output, H, n_lines, queue)
+}
+
+void MaxBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
+                       MluScalarType type, cnrtQueue_t queue) {
+    MLU_REDUCTION_FLOAT_SWITCH(MaxBackwardTyped, input, grad_output, grad_input, H, n_lines, queue)
+}
+
+void MinBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
+                       MluScalarType type, cnrtQueue_t queue) {
+    MLU_REDUCTION_FLOAT_SWITCH(MinBackwardTyped, input, grad_output, grad_input, H, n_lines, queue)
+}
+void SumForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, bool is_mean, MluScalarType type,
+                      cnrtQueue_t queue) {
+    if (FastPathEnabled() && SumForwardVecLaunch(input, output, H, n_lines, is_mean, type, queue)) {
+        return;
+    }
+    MLU_REDUCTION_FLOAT_SWITCH(SumForwardTyped, input, output, H, n_lines, static_cast<int>(is_mean), queue)
+}
+
+void SumBackwardLaunch(const void *grad_output, void *grad_input, int64_t H, int64_t n_lines, bool is_mean,
+                       MluScalarType type, cnrtQueue_t queue) {
+    MLU_REDUCTION_FLOAT_SWITCH(SumBackwardTyped, grad_output, grad_input, H, n_lines, static_cast<int>(is_mean), queue)
+}
+} // namespace infini_train::kernels::mlu

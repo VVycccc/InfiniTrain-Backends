@@ -1,0 +1,430 @@
+// 向量化的转置与切片（纯数据移动）。纯 BANG C kernel + 启动器，不含框架头。
+// 分发在 transform.mlu 的 TransposeLaunch / SliceForwardLaunch / SliceBackwardLaunch；独立回归见
+// tests/transform_vec_test.mlu。
+//
+// 标量版对每个输出元素做一次完整的下标分解。官方 batch 下 GPT-2 每层前向有十几次转置，占了大部分时间。
+// 这里按"块"搬运，不改变任何数值，对所有数值类型逐位一致。
+//
+// 转置：把输入看成 [O][S0][M][S1][I]（lo / hi 是被交换的两个维，lo < hi；I 是 hi 之后各维的张成，
+// M 是两维之间各维的张成），输出是 [O][S1][M][S0][I]。对每个 (o, m)，它是一个 S0×S1 的"原子矩阵"
+// （原子长 I），输入行、输出行都连续。每次取 tA 行 × tB 列的一个分块：
+//   整块搬进 NRAM → __bang_transpose(tA × tB·I) → 按输出行写出。I == 1 时转置结果的每一行就是一条输出行；
+//   I > 1 时再对每个 b 做 (I × tA) 的转置，得到连续的 tA·I 个元素。
+// 切片：最后一维 step == 1 时，每个输出行是输入里一段连续的元素，按行 DMA；反向同理（grad_input 已清零）。
+// 不满足条件（维数、整除、分块放不进 NRAM、最后一维带步长）时不发射，返回 false，由调用方走标量 kernel。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_fast_path.h"
+
+namespace {
+using infini_train::kernels::mlu::MluIndexMeta;
+
+// 每个缓冲区的元素数上限：8 字节类型时三块共 384 KiB（NRAM 为 512 KiB）
+constexpr int64_t TvTileElems = 16384;
+// 切片每行分块的字节数上限
+constexpr int64_t TvSliceBufBytes = 65536;
+
+// Block 任务 + dim = {4, cluster 数, 1}：taskDim 等于设备的 MLU core 总数（MLU590 为 32）。
+cnrtDim3_t TvGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+// 工作项 = (o, m, 行块 ca, 列块 cb)。kAtom1 时原子长为 1，转置结果的第 b 行直接就是一条输出行。
+template <typename E, bool kAtom1>
+__mlu_global__ void TvTransposeKernel(const E *in, E *out, int64_t s0, int64_t s1, int64_t atom, int64_t mid,
+                                      int64_t in_outer, int64_t out_outer, int64_t out_bstride, int64_t tA, int64_t tB,
+                                      int64_t num_items) {
+    __nram__ E src[TvTileElems];
+    __nram__ E dst[TvTileElems];
+    __nram__ E tmp[TvTileElems];
+
+    const int64_t chunks_a = (s0 + tA - 1) / tA;
+    const int64_t chunks_b = (s1 + tB - 1) / tB;
+    const int64_t in_row = mid * s1 * atom;
+    const int64_t out_m = s0 * atom;
+
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t cb = w % chunks_b;
+        const int64_t ca = (w / chunks_b) % chunks_a;
+        const int64_t om = w / (chunks_a * chunks_b);
+        const int64_t m = om % mid;
+        const int64_t o = om / mid;
+        const int64_t a0 = ca * tA;
+        const int64_t b0 = cb * tB;
+        const int64_t ta = (s0 - a0) < tA ? (s0 - a0) : tA;
+        const int64_t tb = (s1 - b0) < tB ? (s1 - b0) : tB;
+        const int64_t tile_cols = tb * atom;
+
+        const E *in_base = in + o * in_outer + a0 * in_row + m * (s1 * atom) + b0 * atom;
+        for (int64_t r = 0; r < ta; ++r) {
+            __memcpy(src + r * tile_cols, in_base + r * in_row, tile_cols * sizeof(E), GDRAM2NRAM);
+        }
+        __bang_transpose(dst, src, static_cast<uint32_t>(ta), static_cast<uint32_t>(tile_cols));
+
+        E *out_base = out + o * out_outer + m * out_m + a0 * atom + b0 * out_bstride;
+        if constexpr (kAtom1) {
+            for (int64_t b = 0; b < tb; ++b) {
+                __memcpy(out_base + b * out_bstride, dst + b * ta, ta * sizeof(E), NRAM2GDRAM);
+            }
+        } else {
+            for (int64_t b = 0; b < tb; ++b) {
+                __bang_transpose(tmp, dst + b * atom * ta, static_cast<uint32_t>(atom), static_cast<uint32_t>(ta));
+                __memcpy(out_base + b * out_bstride, tmp, ta * atom * sizeof(E), NRAM2GDRAM);
+            }
+        }
+    }
+}
+
+// 从连续步长和元素总数反推形状：dims[0] = n / strides[0]，dims[d] = strides[d-1] / strides[d]
+bool TvShapeFromStrides(const int64_t *strides, int ndim, int64_t n, int64_t *dims) {
+    if (strides[ndim - 1] != 1) {
+        return false;
+    }
+    for (int d = 0; d < ndim; ++d) {
+        const int64_t up = (d == 0) ? n : strides[d - 1];
+        if (strides[d] <= 0 || up % strides[d] != 0) {
+            return false;
+        }
+        dims[d] = up / strides[d];
+    }
+    return true;
+}
+
+struct TvTransposePlan {
+    int64_t s0, s1, atom, mid;
+    int64_t in_outer, out_outer, out_bstride;
+    int64_t tA, tB, num_items;
+};
+
+bool TvPlanTranspose(const MluIndexMeta &meta, int64_t dim0, int64_t dim1, int64_t n, TvTransposePlan *p) {
+    if (meta.ndim < 2 || meta.ndim > MLU_MAX_META_DIMS || n <= 0 || dim0 == dim1 || dim0 < 0 || dim1 < 0
+        || dim0 >= meta.ndim || dim1 >= meta.ndim) {
+        return false;
+    }
+    int64_t dims[MLU_MAX_META_DIMS];
+    if (!TvShapeFromStrides(meta.in_strides, meta.ndim, n, dims)) {
+        return false;
+    }
+    const int lo = static_cast<int>(dim0 < dim1 ? dim0 : dim1);
+    const int hi = static_cast<int>(dim0 < dim1 ? dim1 : dim0);
+    // 形状直接由 dims 给出；dims 已由输入步长反推，与输入布局一致
+    const int64_t s0 = dims[lo];
+    const int64_t s1 = dims[hi];
+    int64_t atom = 1, mid = 1, outer = 1;
+    for (int d = hi + 1; d < meta.ndim; ++d) { atom *= dims[d]; }
+    for (int d = lo + 1; d < hi; ++d) { mid *= dims[d]; }
+    for (int d = 0; d < lo; ++d) { outer *= dims[d]; }
+    const int64_t in_row = mid * s1 * atom;      // 输入里相邻两行（a → a+1）的距离
+    const int64_t out_bstride = mid * s0 * atom; // 输出里相邻两个 b 的距离
+    if (s0 <= 0 || s1 <= 0 || atom > TvTileElems) {
+        return false;
+    }
+    // 步长自检：连续布局下 in_strides[d] 是第 d 维之后各维的张成，所以 in_strides[lo] = M·S1·I、in_strides[hi] = I
+    if (meta.in_strides[lo] != in_row || meta.in_strides[hi] != atom) {
+        return false;
+    }
+    // 输出必须是同一组维的连续布局：[O][S1(在 lo)][M][S0(在 hi)][I]。两维之外的步长不变；
+    // 夹在中间的维，步长里 S1 换成了 S0
+    for (int d = 0; d < meta.ndim; ++d) {
+        if (d == lo || d == hi) {
+            continue;
+        }
+        if (d < lo || d > hi) {
+            if (meta.in_strides[d] != meta.out_strides[d]) {
+                return false;
+            }
+        } else if (meta.out_strides[d] * s1 != meta.in_strides[d] * s0) {
+            return false;
+        }
+    }
+    if (meta.out_strides[lo] != out_bstride || meta.out_strides[hi] != atom) {
+        return false;
+    }
+    const int64_t tB = (s1 < TvTileElems / atom) ? s1 : TvTileElems / atom;
+    const int64_t ta_max = TvTileElems / (tB * atom);
+    const int64_t tA = (s0 < ta_max) ? s0 : ta_max;
+    p->s0 = s0;
+    p->s1 = s1;
+    p->atom = atom;
+    p->mid = mid;
+    p->in_outer = s0 * in_row;
+    p->out_outer = s1 * out_bstride;
+    p->out_bstride = out_bstride;
+    p->tA = tA;
+    p->tB = tB;
+    p->num_items = outer * mid * ((s0 + tA - 1) / tA) * ((s1 + tB - 1) / tB);
+    return true;
+}
+
+// 切片：每个输出行（最后一维，长 row_elems 个元素）是输入里一段连续的元素
+template <bool kBackward>
+__mlu_global__ void TvSliceKernel(const char *src_g, char *dst_g, MluIndexMeta meta, int64_t row_elems,
+                                  int64_t elem_size, int64_t num_items) {
+    __nram__ char buf[TvSliceBufBytes];
+
+    const int last = meta.ndim - 1;
+    const int64_t row_bytes = row_elems * elem_size;
+    const int64_t chunks_per_row = (row_bytes + TvSliceBufBytes - 1) / TvSliceBufBytes;
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t o = w / chunks_per_row;
+        const int64_t off = (w % chunks_per_row) * TvSliceBufBytes;
+        const int64_t remaining = row_bytes - off;
+        const int64_t len = remaining < TvSliceBufBytes ? remaining : TvSliceBufBytes;
+
+        int64_t idx = o;
+        int64_t base = meta.starts[last] * meta.in_strides[last];
+        for (int d = last - 1; d >= 0; --d) {
+            const int64_t coord = idx % meta.dims[d];
+            idx /= meta.dims[d];
+            base += (meta.starts[d] + coord * meta.steps[d]) * meta.in_strides[d];
+        }
+        const char *src = kBackward ? (src_g + o * row_bytes + off) : (src_g + base * elem_size + off);
+        char *dst = kBackward ? (dst_g + base * elem_size + off) : (dst_g + o * row_bytes + off);
+        __memcpy(buf, src, len, GDRAM2NRAM);
+        __memcpy(dst, buf, len, NRAM2GDRAM);
+    }
+}
+
+bool TvPlanSlice(const MluIndexMeta &meta, int64_t n, int64_t *row_elems) {
+    if (meta.ndim < 1 || meta.ndim > MLU_MAX_META_DIMS || n <= 0) {
+        return false;
+    }
+    const int last = meta.ndim - 1;
+    if (meta.steps[last] != 1 || meta.dims[last] <= 0 || n % meta.dims[last] != 0) {
+        return false;
+    }
+    *row_elems = meta.dims[last];
+    return true;
+}
+
+constexpr int64_t TvMaskChunk = 16384;
+constexpr int TvMaskAlign = 128;
+constexpr int TvMaskPadded = TvMaskChunk + TvMaskAlign;
+
+template <typename U>
+__mlu_device__ void TvMaskApplyChunk(U *out_buf, const U *in_buf, const U *m_buf, const U *val_vec, U *eq, U *vbuf,
+                                     U one_val, int lenp) {
+    __bang_eq_scalar(eq, m_buf, one_val, lenp);
+    __bang_neg(eq, eq, lenp);
+    __bang_band(vbuf, val_vec, eq, lenp);
+    __bang_bnot(eq, eq, lenp);
+    __bang_band(out_buf, in_buf, eq, lenp);
+    __bang_bor(out_buf, out_buf, vbuf, lenp);
+}
+
+// lead=false（mask[i % mask_extent]），每段长 mask_extent >= 256 或仅一段时按 (段, 块) 切分
+template <typename U>
+__mlu_global__ void TvMaskTrailingSegKernel(const U *in, const U *mask, U *out, U one_val, U fill_val,
+                                            int64_t mask_extent, int64_t chunks_per_seg, int64_t num_items) {
+    __nram__ U x[TvMaskPadded];
+    __nram__ U m[TvMaskPadded];
+    __nram__ U eq[TvMaskPadded];
+    __nram__ U vbuf[TvMaskPadded];
+    __nram__ U val_vec[TvMaskPadded];
+
+    __bang_write_value(val_vec, TvMaskPadded, fill_val);
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t seg = w / chunks_per_seg;
+        const int64_t off = (w % chunks_per_seg) * TvMaskChunk;
+        const int64_t rem = mask_extent - off;
+        const int len = rem < TvMaskChunk ? static_cast<int>(rem) : static_cast<int>(TvMaskChunk);
+        const int lenp = (len + TvMaskAlign - 1) / TvMaskAlign * TvMaskAlign;
+        const int64_t base = seg * mask_extent + off;
+        __memcpy(x, in + base, len * sizeof(U), GDRAM2NRAM);
+        __memcpy(m, mask + off, len * sizeof(U), GDRAM2NRAM);
+        TvMaskApplyChunk(x, x, m, val_vec, eq, vbuf, one_val, lenp);
+        __memcpy(out + base, x, len * sizeof(U), NRAM2GDRAM);
+    }
+}
+
+// lead=false 且 mask_extent < 256 且多段：先把 mask 在 NRAM 内倍增铺平到 tile_len，再整块流式处理 input
+template <typename U>
+__mlu_global__ void TvMaskTrailingTiledKernel(const U *in, const U *mask, U *out, U one_val, U fill_val,
+                                              int64_t mask_extent, int64_t tile_len, int64_t num_elements) {
+    __nram__ U x[TvMaskPadded];
+    __nram__ U m[TvMaskPadded];
+    __nram__ U eq[TvMaskPadded];
+    __nram__ U vbuf[TvMaskPadded];
+    __nram__ U val_vec[TvMaskPadded];
+
+    __bang_write_value(val_vec, TvMaskPadded, fill_val);
+    __memcpy(m, mask, static_cast<int>(mask_extent) * sizeof(U), GDRAM2NRAM);
+    int64_t filled = mask_extent;
+    while (filled < tile_len) {
+        const int64_t copy = (tile_len - filled) < filled ? (tile_len - filled) : filled;
+        __memcpy(m + filled, m, static_cast<int>(copy) * sizeof(U), NRAM2NRAM);
+        filled += copy;
+    }
+
+    const int64_t num_chunks = (num_elements + tile_len - 1) / tile_len;
+    for (int64_t ch = taskId; ch < num_chunks; ch += taskDim) {
+        const int64_t off = ch * tile_len;
+        const int64_t rem = num_elements - off;
+        const int len = rem < tile_len ? static_cast<int>(rem) : static_cast<int>(tile_len);
+        const int lenp = (len + TvMaskAlign - 1) / TvMaskAlign * TvMaskAlign;
+        __memcpy(x, in + off, len * sizeof(U), GDRAM2NRAM);
+        TvMaskApplyChunk(x, x, m, val_vec, eq, vbuf, one_val, lenp);
+        __memcpy(out + off, x, len * sizeof(U), NRAM2GDRAM);
+    }
+}
+
+// lead=true（mask[i / inner]）：整段 inner 共用同一个标量 mask 判定，命中直接整块 DMA 写 fill_val，否则整块拷贝
+template <typename U>
+__mlu_global__ void TvMaskLeadingKernel(const U *in, const U *mask, U *out, U one_val, U fill_val, int64_t inner,
+                                        int64_t chunks_per_row, int64_t num_items) {
+    __nram__ U x[TvMaskPadded];
+    __nram__ U val_vec[TvMaskPadded];
+
+    __bang_write_value(val_vec, TvMaskPadded, fill_val);
+    for (int64_t w = taskId; w < num_items; w += taskDim) {
+        const int64_t row = w / chunks_per_row;
+        const int64_t off = (w % chunks_per_row) * TvMaskChunk;
+        const int64_t rem = inner - off;
+        const int len = rem < TvMaskChunk ? static_cast<int>(rem) : static_cast<int>(TvMaskChunk);
+        const int64_t base = row * inner + off;
+        if (mask[row] == one_val) {
+            __memcpy(out + base, val_vec, len * sizeof(U), NRAM2GDRAM);
+        } else {
+            __memcpy(x, in + base, len * sizeof(U), GDRAM2NRAM);
+            __memcpy(out + base, x, len * sizeof(U), NRAM2GDRAM);
+        }
+    }
+}
+
+template <typename U>
+void TvMaskTyped(const void *in, const void *mask, void *out, uint32_t one_bits, uint32_t fill_bits, bool lead,
+                 int64_t mask_extent, int64_t inner, int64_t num_elements, cnrtQueue_t queue) {
+    U one_val = 0;
+    U fill_val = 0;
+    __builtin_memcpy(&one_val, &one_bits, sizeof(U));
+    __builtin_memcpy(&fill_val, &fill_bits, sizeof(U));
+    const U *pin = static_cast<const U *>(in);
+    const U *pmask = static_cast<const U *>(mask);
+    U *pout = static_cast<U *>(out);
+
+    if (!lead || inner == 1) {
+        if (mask_extent >= 256 || num_elements == mask_extent) {
+            const int64_t chunks_per_seg = (mask_extent + TvMaskChunk - 1) / TvMaskChunk;
+            const int64_t num_items = (num_elements / mask_extent) * chunks_per_seg;
+            TvMaskTrailingSegKernel<U><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(pin, pmask, pout, one_val, fill_val,
+                                                                               mask_extent, chunks_per_seg, num_items);
+        } else {
+            const int64_t tile_len = (TvMaskChunk / mask_extent) * mask_extent;
+            TvMaskTrailingTiledKernel<U><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(pin, pmask, pout, one_val, fill_val,
+                                                                                 mask_extent, tile_len, num_elements);
+        }
+        return;
+    }
+    const int64_t chunks_per_row = (inner + TvMaskChunk - 1) / TvMaskChunk;
+    const int64_t num_items = mask_extent * chunks_per_row;
+    TvMaskLeadingKernel<U>
+        <<<TvGrid(), cnrtFuncTypeBlock, queue>>>(pin, pmask, pout, one_val, fill_val, inner, chunks_per_row, num_items);
+}
+} // namespace
+
+namespace infini_train::kernels::mlu {
+
+template <typename E>
+static void TvTransposeTyped(const void *input, void *output, const TvTransposePlan &p, cnrtQueue_t queue) {
+    if (p.atom == 1) {
+        TvTransposeKernel<E, true><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const E *>(input), static_cast<E *>(output), p.s0, p.s1, p.atom, p.mid, p.in_outer, p.out_outer,
+            p.out_bstride, p.tA, p.tB, p.num_items);
+    } else {
+        TvTransposeKernel<E, false><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(
+            static_cast<const E *>(input), static_cast<E *>(output), p.s0, p.s1, p.atom, p.mid, p.in_outer, p.out_outer,
+            p.out_bstride, p.tA, p.tB, p.num_items);
+    }
+}
+
+// 向量化转置：输入输出都是连续布局。能处理时发射并返回 true；否则不发射、返回 false。
+bool TransposeVecLaunch(const void *input, void *output, MluIndexMeta meta, int64_t dim0, int64_t dim1,
+                        int64_t num_elements, int elem_size, cnrtQueue_t queue) {
+    TvTransposePlan p{};
+    if (!TvPlanTranspose(meta, dim0, dim1, num_elements, &p)) {
+        return false;
+    }
+    switch (elem_size) {
+    case 1:
+        TvTransposeTyped<int8_t>(input, output, p, queue);
+        return true;
+    case 2:
+        TvTransposeTyped<int16_t>(input, output, p, queue);
+        return true;
+    case 4:
+        // 纯数据移动，按 4 字节原样搬运
+        TvTransposeTyped<float>(input, output, p, queue);
+        return true;
+    case 8:
+        TvTransposeTyped<uint64_t>(input, output, p, queue);
+        return true;
+    default:
+        return false;
+    }
+}
+
+// 向量化切片前向 / 反向。能处理时发射并返回 true；否则不发射、返回 false。
+bool SliceForwardVecLaunch(const void *input, void *output, MluIndexMeta meta, int64_t num_elements, int elem_size,
+                           cnrtQueue_t queue) {
+    int64_t row_elems = 0;
+    if (!TvPlanSlice(meta, num_elements, &row_elems) || elem_size <= 0) {
+        return false;
+    }
+    const int64_t row_bytes = row_elems * elem_size;
+    const int64_t num_rows = num_elements / row_elems;
+    const int64_t num_items = num_rows * ((row_bytes + TvSliceBufBytes - 1) / TvSliceBufBytes);
+    TvSliceKernel<false><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(
+        static_cast<const char *>(input), static_cast<char *>(output), meta, row_elems, elem_size, num_items);
+    return true;
+}
+
+bool SliceBackwardVecLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
+                            int elem_size, cnrtQueue_t queue) {
+    int64_t row_elems = 0;
+    if (!TvPlanSlice(meta, num_elements, &row_elems) || elem_size <= 0) {
+        return false;
+    }
+    const int64_t row_bytes = row_elems * elem_size;
+    const int64_t num_rows = num_elements / row_elems;
+    const int64_t num_items = num_rows * ((row_bytes + TvSliceBufBytes - 1) / TvSliceBufBytes);
+    TvSliceKernel<true><<<TvGrid(), cnrtFuncTypeBlock, queue>>>(
+        static_cast<const char *>(grad_output), static_cast<char *>(grad_input), meta, row_elems, elem_size, num_items);
+    return true;
+}
+
+bool MaskVecLaunch(const void *input, const void *mask, void *output, uint32_t one_bits, uint32_t fill_bits, bool lead,
+                   int64_t mask_extent, int64_t inner, int64_t num_elements, int elem_size, cnrtQueue_t queue) {
+    if (num_elements <= 0) {
+        return num_elements == 0;
+    }
+    if (mask_extent <= 0 || inner <= 0 || mask_extent * inner != num_elements) {
+        return false;
+    }
+    switch (elem_size) {
+    case 1:
+        TvMaskTyped<int8_t>(input, mask, output, one_bits, fill_bits, lead, mask_extent, inner, num_elements, queue);
+        return true;
+    case 2:
+        TvMaskTyped<int16_t>(input, mask, output, one_bits, fill_bits, lead, mask_extent, inner, num_elements, queue);
+        return true;
+    case 4:
+        TvMaskTyped<int32_t>(input, mask, output, one_bits, fill_bits, lead, mask_extent, inner, num_elements, queue);
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace infini_train::kernels::mlu
