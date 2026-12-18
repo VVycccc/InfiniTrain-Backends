@@ -419,7 +419,8 @@ bool TryCnnlBiasAddBackward(Device device, const std::shared_ptr<Tensor> &grad_o
 }
 
 bool TryCnnlBatchMatMulRaw(Device device, bool trans_a, bool trans_b, int64_t bs, int64_t m, int64_t n, int64_t k,
-                           const void *a_ptr, const void *b_ptr, void *d_ptr, DataType dtype, const char *debug_name) {
+                           const void *a_ptr, const void *b_ptr, void *d_ptr, DataType dtype, DataType acc_dtype,
+                           const char *debug_name) {
     if (!CnnlGemmEnabled() || !FitsInt32(bs) || !FitsInt32(m) || !FitsInt32(n) || !FitsInt32(k)) {
         return false;
     }
@@ -430,7 +431,8 @@ bool TryCnnlBatchMatMulRaw(Device device, bool trans_a, bool trans_b, int64_t bs
         return false;
     }
     cnnlDataType_t cnnl_dt;
-    if (!ToCnnlDtype(dtype, &cnnl_dt)) {
+    cnnlDataType_t cnnl_acc_dt;
+    if (!ToCnnlDtype(dtype, &cnnl_dt) || !ToCnnlDtype(acc_dtype, &cnnl_acc_dt)) {
         return false;
     }
 
@@ -444,7 +446,7 @@ bool TryCnnlBatchMatMulRaw(Device device, bool trans_a, bool trans_b, int64_t bs
     MLU_CNNL_CHECK(cnnlCreateTensorDescriptor(&d_desc));
     MLU_CNNL_CHECK(cnnlSetTensorDescriptor(a_desc, CNNL_LAYOUT_ARRAY, cnnl_dt, 1, ad));
     MLU_CNNL_CHECK(cnnlSetTensorDescriptor(b_desc, CNNL_LAYOUT_ARRAY, cnnl_dt, 1, bd));
-    MLU_CNNL_CHECK(cnnlSetTensorDescriptor(d_desc, CNNL_LAYOUT_ARRAY, cnnl_dt, 1, dd));
+    MLU_CNNL_CHECK(cnnlSetTensorDescriptor(d_desc, CNNL_LAYOUT_ARRAY, cnnl_acc_dt, 1, dd));
 
     cnnlStrideBatchMatMulDescriptor_t desc = nullptr;
     cnnlStrideBatchMatMulAlgo_t algo = nullptr;
@@ -503,26 +505,27 @@ bool TryCnnlBatchMatMulRaw(Device device, bool trans_a, bool trans_b, int64_t bs
 std::shared_ptr<Tensor> TryCnnlBatchMatMul(bool trans_a, bool trans_b, int64_t bs, int64_t m, int64_t n, int64_t k,
                                            const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
                                            const std::vector<int64_t> &out_dims, DataType out_dtype, Device device,
-                                           const char *debug_name) {
+                                           const char *debug_name, bool force_f32_out = false) {
     if (bs == 1) {
-        return TryCnnlMatMul2D(trans_a, trans_b, m, n, k, a, b, out_dims, out_dtype, device, debug_name);
+        return TryCnnlMatMul2D(trans_a, trans_b, m, n, k, a, b, out_dims, out_dtype, device, debug_name, force_f32_out);
     }
     if (!CnnlGemmEnabled()) {
         return nullptr;
     }
     const DataType compute_dt = PromoteDataTypes(a->Dtype(), b->Dtype());
+    const DataType acc_dt = force_f32_out ? DataType::kFLOAT32 : compute_dt;
     cnnlDataType_t unused_dt;
-    if (!ToCnnlDtype(compute_dt, &unused_dt)) {
+    if (!ToCnnlDtype(compute_dt, &unused_dt) || !ToCnnlDtype(acc_dt, &unused_dt)) {
         return nullptr;
     }
     auto a_use = CastIfNeeded(a, compute_dt);
     auto b_use = CastIfNeeded(b, compute_dt);
-    auto out = std::make_shared<Tensor>(out_dims, compute_dt, device);
+    auto out = std::make_shared<Tensor>(out_dims, acc_dt, device);
     if (!TryCnnlBatchMatMulRaw(device, trans_a, trans_b, bs, m, n, k, a_use->DataPtr(), b_use->DataPtr(),
-                               out->DataPtr(), compute_dt, debug_name)) {
+                               out->DataPtr(), compute_dt, acc_dt, debug_name)) {
         return nullptr;
     }
-    if (out_dtype != compute_dt) {
+    if (!force_f32_out && out_dtype != acc_dt) {
         return std::make_shared<Tensor>(out->To(out_dtype));
     }
     return out;
@@ -605,26 +608,32 @@ std::shared_ptr<Tensor> LinearBackwardInput(const std::shared_ptr<Tensor> &weigh
     CHECK_EQ(weight->Dims().size(), 2);
     CHECK_EQ(weight->Dims()[transpose ? 1 : 0], in_features) << "Linear weight width mismatch";
     CHECK_EQ(weight->Dims()[transpose ? 0 : 1], out_features) << "Linear weight width mismatch";
+    // Same dtype policy as the CUDA / MACA backends: the GEMM runs in the dtype the forward used and the incoming
+    // gradient is cast to it first, so an FP32 gradient from CrossEntropy does not turn the whole backward into FP32.
+    // FIXME: the bf16 result is stored in FP32 like on CUDA / MACA; revisit when autograd/autocast owns this.
+    const auto compute_dtype = weight->Dtype();
+    const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
     const int64_t rows = LinearRows(input_dims);
     if (rows == 0 || in_features == 0) {
-        return std::make_shared<Tensor>(input_dims, grad_output->Dtype(), grad_output->GetDevice());
+        return std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
     }
-    auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(), grad_output->GetDevice());
+    auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
     if (!grad_output->NumElements()) {
         grad_input->Fill(0.0);
         return grad_input;
     }
+    auto grad_compute = CastIfNeeded(grad_output, compute_dtype);
 #ifdef USE_CNNL
     // transpose=true: weight is [out, in] and grad_input = grad_output * weight (NN);
     // transpose=false: weight is [in, out] and grad_input = grad_output * weight^T (NT).
-    if (auto cnnl_out
-        = TryCnnlMatMul2D(false, !transpose, rows, in_features, out_features, grad_output, weight, input_dims,
-                          grad_output->Dtype(), grad_output->GetDevice(), "LinearBackwardInput")) {
+    if (auto cnnl_out = TryCnnlMatMul2D(false, !transpose, rows, in_features, out_features, grad_compute, weight,
+                                        input_dims, output_dtype, grad_output->GetDevice(), "LinearBackwardInput",
+                                        output_dtype != compute_dtype)) {
         return cnnl_out;
     }
 #endif
 
-    auto g_host = ToHostFloat(grad_output, grad_output->GetDevice().type());
+    auto g_host = ToHostFloat(grad_compute, grad_compute->GetDevice().type());
     auto w_host = ToHostFloat(weight, weight->GetDevice().type());
     std::vector<float> gi_host(static_cast<size_t>(rows * in_features));
 
@@ -645,9 +654,14 @@ std::shared_ptr<Tensor> LinearBackwardWeight(const std::shared_ptr<Tensor> &inpu
                                              int64_t in_features, int64_t out_features) {
     CheckLinearGradient(input->Dims(), grad_output->Dims(), in_features, out_features);
     CHECK(input->GetDevice() == grad_output->GetDevice()) << "Linear gradient device mismatch";
+    // Same dtype policy as the CUDA / MACA backends: the GEMM runs in the dtype the forward used and the incoming
+    // gradient is cast to it first, so an FP32 gradient from CrossEntropy does not turn the whole backward into FP32.
+    // FIXME: the bf16 result is stored in FP32 like on CUDA / MACA; revisit when autograd/autocast owns this.
+    const auto compute_dtype = input->Dtype();
+    const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
     const std::vector<int64_t> weight_dims
         = transpose ? std::vector<int64_t>{out_features, in_features} : std::vector<int64_t>{in_features, out_features};
-    auto grad_weight = std::make_shared<Tensor>(weight_dims, grad_output->Dtype(), grad_output->GetDevice());
+    auto grad_weight = std::make_shared<Tensor>(weight_dims, output_dtype, grad_output->GetDevice());
     if (!grad_weight->NumElements()) {
         return grad_weight;
     }
@@ -656,20 +670,23 @@ std::shared_ptr<Tensor> LinearBackwardWeight(const std::shared_ptr<Tensor> &inpu
         grad_weight->Fill(0.0);
         return grad_weight;
     }
+    auto grad_compute = CastIfNeeded(grad_output, compute_dtype);
 #ifdef USE_CNNL
     // transpose=true: grad_weight(out,in) = grad_output^T(out,rows) * input(rows,in);
     // transpose=false: grad_weight(in,out) = input^T(in,rows) * grad_output(rows,out).
-    auto cnnl_out = transpose
-                      ? TryCnnlMatMul2D(true, false, out_features, in_features, rows, grad_output, input, weight_dims,
-                                        grad_output->Dtype(), grad_output->GetDevice(), "LinearBackwardWeight")
-                      : TryCnnlMatMul2D(true, false, in_features, out_features, rows, input, grad_output, weight_dims,
-                                        grad_output->Dtype(), grad_output->GetDevice(), "LinearBackwardWeight");
+    auto cnnl_out = transpose ? TryCnnlMatMul2D(true, false, out_features, in_features, rows, grad_compute, input,
+                                                weight_dims, output_dtype, grad_output->GetDevice(),
+                                                "LinearBackwardWeight", output_dtype != compute_dtype)
+                              : TryCnnlMatMul2D(true, false, in_features, out_features, rows, input, grad_compute,
+                                                weight_dims, output_dtype, grad_output->GetDevice(),
+                                                "LinearBackwardWeight", output_dtype != compute_dtype);
     if (cnnl_out) {
         return cnnl_out;
     }
 #endif
+
     auto in_host = ToHostFloat(input, input->GetDevice().type());
-    auto g_host = ToHostFloat(grad_output, grad_output->GetDevice().type());
+    auto g_host = ToHostFloat(grad_compute, grad_compute->GetDevice().type());
     std::vector<float> gw_host(static_cast<size_t>(out_features * in_features));
 
     if (transpose) {
@@ -687,8 +704,13 @@ std::shared_ptr<Tensor> LinearBackwardWeight(const std::shared_ptr<Tensor> &inpu
 std::shared_ptr<Tensor> LinearBackwardBias(const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
     CHECK_GE(grad_output->Dims().size(), 2);
     CHECK_EQ(grad_output->Dims().back(), out_features) << "Linear bias gradient width mismatch";
+    // Same dtype policy as the CUDA / MACA backends: the GEMM runs in the dtype the forward used and the incoming
+    // gradient is cast to it first, so an FP32 gradient from CrossEntropy does not turn the whole backward into FP32.
+    // FIXME: the bf16 result is stored in FP32 like on CUDA / MACA; revisit when autograd/autocast owns this.
+    const auto compute_dtype = grad_output->Dtype();
+    const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
     auto grad_bias
-        = std::make_shared<Tensor>(std::vector<int64_t>{out_features}, grad_output->Dtype(), grad_output->GetDevice());
+        = std::make_shared<Tensor>(std::vector<int64_t>{out_features}, output_dtype, grad_output->GetDevice());
     if (!grad_bias->NumElements()) {
         return grad_bias;
     }
@@ -698,7 +720,8 @@ std::shared_ptr<Tensor> LinearBackwardBias(const std::shared_ptr<Tensor> &grad_o
         return grad_bias;
     }
 #ifdef USE_CNNL
-    if (TryCnnlBiasAddBackward(grad_output->GetDevice(), grad_output, grad_bias, rows, out_features)) {
+    if (grad_bias->Dtype() == grad_output->Dtype()
+        && TryCnnlBiasAddBackward(grad_output->GetDevice(), grad_output, grad_bias, rows, out_features)) {
         return grad_bias;
     }
 #endif
@@ -764,20 +787,27 @@ std::shared_ptr<Tensor> MatmulBackwardInput(const std::shared_ptr<Tensor> &other
     const int64_t n = grad_dims[grad_dims.size() - 1];
     const int64_t k = other_dims[other_dims.size() - 2];
     const int64_t bs = NumElementsOf(std::vector<int64_t>(grad_dims.begin(), grad_dims.end() - 2));
+    // Same dtype policy as the CUDA / MACA backends: the GEMM runs in the dtype the forward used and the incoming
+    // gradient is cast to it first, so an FP32 gradient from CrossEntropy does not turn the whole backward into FP32.
+    // FIXME: the bf16 result is stored in FP32 like on CUDA / MACA; revisit when autograd/autocast owns this.
+    const auto compute_dtype = other->Dtype();
+    const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
 
     if (bs == 0 || m == 0 || k == 0) {
-        return std::make_shared<Tensor>(input_dims, grad_output->Dtype(), grad_output->GetDevice());
+        return std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
     }
-    auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(), grad_output->GetDevice());
+    auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype, grad_output->GetDevice());
+    auto grad_compute = CastIfNeeded(grad_output, compute_dtype);
 #ifdef USE_CNNL
     // grad_input(bs,m,k) = grad(bs,m,n) * other(bs,k,n)^T
-    if (auto cnnl_out = TryCnnlBatchMatMul(false, true, bs, m, k, n, grad_output, other, input_dims,
-                                           grad_output->Dtype(), grad_output->GetDevice(), "MatmulBackwardInput")) {
+    if (auto cnnl_out
+        = TryCnnlBatchMatMul(false, true, bs, m, k, n, grad_compute, other, input_dims, output_dtype,
+                             grad_output->GetDevice(), "MatmulBackwardInput", output_dtype != compute_dtype)) {
         return cnnl_out;
     }
 #endif
 
-    auto g_host = ToHostFloat(grad_output, grad_output->GetDevice().type());
+    auto g_host = ToHostFloat(grad_compute, grad_compute->GetDevice().type());
     auto b_host = ToHostFloat(other, other->GetDevice().type());
     std::vector<float> gi_host(static_cast<size_t>(bs * m * k));
 
@@ -802,21 +832,28 @@ std::shared_ptr<Tensor> MatmulBackwardOther(const std::shared_ptr<Tensor> &input
     const int64_t k = input_dims[input_dims.size() - 1];
     const int64_t n = grad_dims[grad_dims.size() - 1];
     const int64_t bs = NumElementsOf(std::vector<int64_t>(input_dims.begin(), input_dims.end() - 2));
+    // Same dtype policy as the CUDA / MACA backends: the GEMM runs in the dtype the forward used and the incoming
+    // gradient is cast to it first, so an FP32 gradient from CrossEntropy does not turn the whole backward into FP32.
+    // FIXME: the bf16 result is stored in FP32 like on CUDA / MACA; revisit when autograd/autocast owns this.
+    const auto compute_dtype = input1->Dtype();
+    const auto output_dtype = compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
 
     if (bs == 0 || k == 0 || n == 0) {
-        return std::make_shared<Tensor>(other_dims, grad_output->Dtype(), grad_output->GetDevice());
+        return std::make_shared<Tensor>(other_dims, output_dtype, grad_output->GetDevice());
     }
-    auto grad_other = std::make_shared<Tensor>(other_dims, grad_output->Dtype(), grad_output->GetDevice());
+    auto grad_other = std::make_shared<Tensor>(other_dims, output_dtype, grad_output->GetDevice());
+    auto grad_compute = CastIfNeeded(grad_output, compute_dtype);
 #ifdef USE_CNNL
     // grad_other(bs,k,n) = input(bs,m,k)^T * grad(bs,m,n)
-    if (auto cnnl_out = TryCnnlBatchMatMul(true, false, bs, k, n, m, input1, grad_output, other_dims,
-                                           grad_output->Dtype(), grad_output->GetDevice(), "MatmulBackwardOther")) {
+    if (auto cnnl_out
+        = TryCnnlBatchMatMul(true, false, bs, k, n, m, input1, grad_compute, other_dims, output_dtype,
+                             grad_output->GetDevice(), "MatmulBackwardOther", output_dtype != compute_dtype)) {
         return cnnl_out;
     }
 #endif
 
     auto a_host = ToHostFloat(input1, input1->GetDevice().type());
-    auto g_host = ToHostFloat(grad_output, grad_output->GetDevice().type());
+    auto g_host = ToHostFloat(grad_compute, grad_compute->GetDevice().type());
     std::vector<float> go_host(static_cast<size_t>(bs * k * n));
 
     for (int64_t b = 0; b < bs; ++b) {
