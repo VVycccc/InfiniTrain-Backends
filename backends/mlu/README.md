@@ -91,10 +91,11 @@ FP32 and 41 in BF16, on one binary and in the script's default launch mode (`MLU
 zero 14, 8_proc 10, lr_scheduler 10, recompute 14, lora 16 and checkpoint 6. The whole set takes 1 h 49 min of wall
 time, 41 min of it training. Every step loss is identical to the earlier runs made with `MLU_DEBUG_SYNC=1`.
 
-In FP32 the layouts agree to 1e-6: DP8, PP8 and PP4+VPP2 print 5.219545 ... 4.800731 over the ten steps and the TP
-layouts 5.219546 ... 4.800732. In BF16 the multi-card layouts differ slightly more, by less than 0.005 at step 10
-(DP8 4.751565, ZeRO DP8 4.753028, TP4 4.752314, PP8 4.755935). Per step, a single card takes 0.6 s at batch 4 and
-8.4 s at batch 80, DP8 1.2 s at batch 10 per card, TP4 3.7 s at batch 40 and PP8 2.2 s at batch 10.
+In FP32 the layouts at the official total batch of 5120 tokens agree to 1e-6 over the ten steps: DP8 prints
+5.219545 ... 4.800731 and the TP layouts 5.219546 ... 4.800732. In BF16 the multi-card layouts differ slightly
+more, by less than 0.005 at step 10 (DP8 4.751565, ZeRO DP8 4.753028, TP4 4.752314, PP8 4.755935). Per step, a
+single card takes 0.6 s at batch 4 and 8.4 s at batch 80, DP8 1.2 s at batch 10 per card, TP4 3.7 s at batch 40 and
+PP8 2.2 s at batch 10.
 
 A quick check of one multi-card path is the smoke script, which runs one step of DataParallel on N cards:
 
