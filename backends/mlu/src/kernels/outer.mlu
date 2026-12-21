@@ -1,0 +1,161 @@
+// Outer 前向反向（对应上游 src/kernels/cuda/outer.cu）：output[m, n] = input[m] * other[n]，input [M]、other [N]。
+// 纯 BANG C kernel + 启动器（cncc 编译，不含框架头）；框架集成见 outer.cc。
+// 反向：grad_input[m] = sum_n grad[m, n] * other[n]，grad_other[n] = sum_m grad[m, n] * input[m]，
+// 以 float 累加后写入 FP32 梯度（bf16 计算时也是 FP32，同 CUDA）。
+
+#include <stdint.h>
+
+#include <bang.h>
+
+#include "kernels/mlu_kernel_api.h"
+
+namespace infini_train::kernels::mlu {
+namespace {
+
+constexpr int64_t kOuterChunk = 16384;
+constexpr int kOuterAlign = 128;
+constexpr int64_t kOuterPadded = kOuterChunk + kOuterAlign;
+
+// Block 任务 + dim = {4, cluster 数, 1}：taskDim 等于设备的 MLU core 总数（MLU590 为 32）。
+cnrtDim3_t OuterGrid() {
+    int clusters = 0;
+    int device = 0;
+    if (cnrtGetDevice(&device) == cnrtSuccess) {
+        cnrtDeviceGetAttribute(&clusters, cnrtAttrClusterCount, device);
+    }
+    if (clusters < 1) {
+        clusters = 4;
+    }
+    cnrtDim3_t dim = {4, static_cast<unsigned int>(clusters), 1};
+    return dim;
+}
+
+inline __mlu_device__ void OuterToF32(float *dst, const bfloat16_t *src, int n) { __bang_bfloat162float(dst, src, n); }
+inline __mlu_device__ void OuterToF32(float *dst, const half *src, int n) { __bang_half2float(dst, src, n); }
+inline __mlu_device__ void OuterFromF32(bfloat16_t *dst, const float *src, int n) {
+    __bang_float2bfloat16(dst, src, n);
+}
+inline __mlu_device__ void OuterFromF32(half *dst, const float *src, int n) { __bang_float2half(dst, src, n); }
+
+// 读入一段 GDRAM 数据到 float 缓冲区（16 位类型先转 float）；补齐到向量长度的部分填 0，求和时不起作用
+template <typename T> inline __mlu_device__ void OuterLoad(float *dst, T *raw, const T *src, int len, int lenp) {
+    if constexpr (sizeof(T) == sizeof(float)) {
+        __memcpy(dst, src, len * sizeof(T), GDRAM2NRAM);
+    } else {
+        __memcpy(raw, src, len * sizeof(T), GDRAM2NRAM);
+        OuterToF32(dst, raw, lenp);
+    }
+    for (int p = len; p < lenp; ++p) { dst[p] = 0.0f; }
+}
+
+// 前向：工作项 = (行 m, n 方向的块)，块内是同一个标量 input[m] 乘上 other 的一段；结果只舍入一次
+template <typename T>
+__mlu_global__ void OuterForwardKernel(const T *input, const T *other, T *output, int64_t M, int64_t N) {
+    __nram__ T raw[kOuterPadded];
+    __nram__ float x[kOuterPadded];
+
+    const int64_t chunks = (N + kOuterChunk - 1) / kOuterChunk;
+    for (int64_t w = taskId; w < M * chunks; w += taskDim) {
+        const int64_t m = w / chunks;
+        const int64_t off = (w % chunks) * kOuterChunk;
+        const int64_t remaining = N - off;
+        const int len = remaining < kOuterChunk ? static_cast<int>(remaining) : static_cast<int>(kOuterChunk);
+        const int lenp = (len + kOuterAlign - 1) / kOuterAlign * kOuterAlign;
+        OuterLoad(x, raw, other + off, len, lenp);
+        __bang_mul_scalar(x, x, static_cast<float>(input[m]), lenp);
+        if constexpr (sizeof(T) == sizeof(float)) {
+            __memcpy(output + m * N + off, x, len * sizeof(T), NRAM2GDRAM);
+        } else {
+            OuterFromF32(raw, x, lenp);
+            __memcpy(output + m * N + off, raw, len * sizeof(T), NRAM2GDRAM);
+        }
+    }
+}
+
+// grad_input[m] = sum_n grad[m, n] * other[n]：每个 task 处理若干整行，行内按块相乘后求和
+template <typename T>
+__mlu_global__ void OuterGradInputKernel(const T *grad, const T *other, float *grad_input, int64_t M, int64_t N) {
+    __nram__ T raw_g[kOuterPadded];
+    __nram__ T raw_o[kOuterPadded];
+    __nram__ float g[kOuterPadded];
+    __nram__ float o[kOuterPadded];
+
+    for (int64_t m = taskId; m < M; m += taskDim) {
+        float acc = 0.0f;
+        for (int64_t off = 0; off < N; off += kOuterChunk) {
+            const int64_t remaining = N - off;
+            const int len = remaining < kOuterChunk ? static_cast<int>(remaining) : static_cast<int>(kOuterChunk);
+            const int lenp = (len + kOuterAlign - 1) / kOuterAlign * kOuterAlign;
+            OuterLoad(g, raw_g, grad + m * N + off, len, lenp);
+            OuterLoad(o, raw_o, other + off, len, lenp);
+            __bang_mul(g, g, o, lenp);
+            acc += __bang_sum(g, lenp);
+        }
+        grad_input[m] = acc;
+    }
+}
+
+// grad_other[n] = sum_m grad[m, n] * input[m]：每个 task 负责 n 方向的一块，按行依次乘上标量后累加
+template <typename T>
+__mlu_global__ void OuterGradOtherKernel(const T *grad, const T *input, float *grad_other, int64_t M, int64_t N) {
+    __nram__ T raw_g[kOuterPadded];
+    __nram__ float g[kOuterPadded];
+    __nram__ float acc[kOuterPadded];
+
+    const int64_t chunks = (N + kOuterChunk - 1) / kOuterChunk;
+    for (int64_t c = taskId; c < chunks; c += taskDim) {
+        const int64_t off = c * kOuterChunk;
+        const int64_t remaining = N - off;
+        const int len = remaining < kOuterChunk ? static_cast<int>(remaining) : static_cast<int>(kOuterChunk);
+        const int lenp = (len + kOuterAlign - 1) / kOuterAlign * kOuterAlign;
+        __bang_write_value(acc, lenp, 0.0f);
+        for (int64_t m = 0; m < M; ++m) {
+            OuterLoad(g, raw_g, grad + m * N + off, len, lenp);
+            __bang_mul_scalar(g, g, static_cast<float>(input[m]), lenp);
+            __bang_add(acc, acc, g, lenp);
+        }
+        __memcpy(grad_other + off, acc, len * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+template <typename T>
+void OuterForwardTyped(const void *input, const void *other, void *output, int64_t M, int64_t N, cnrtQueue_t queue) {
+    OuterForwardKernel<T><<<OuterGrid(), cnrtFuncTypeBlock, queue>>>(
+        static_cast<const T *>(input), static_cast<const T *>(other), static_cast<T *>(output), M, N);
+}
+
+template <typename T>
+void OuterBackwardTyped(const void *input, const void *other, const void *grad, void *grad_input, void *grad_other,
+                        int64_t M, int64_t N, cnrtQueue_t queue) {
+    OuterGradInputKernel<T><<<OuterGrid(), cnrtFuncTypeBlock, queue>>>(
+        static_cast<const T *>(grad), static_cast<const T *>(other), static_cast<float *>(grad_input), M, N);
+    OuterGradOtherKernel<T><<<OuterGrid(), cnrtFuncTypeBlock, queue>>>(
+        static_cast<const T *>(grad), static_cast<const T *>(input), static_cast<float *>(grad_other), M, N);
+}
+
+// 浮点三型分发（同 reduction.mlu 的 MLU_REDUCTION_FLOAT_SWITCH）
+#define MLU_OUTER_FLOAT_SWITCH(fn, ...)                                                                                \
+    switch (type) {                                                                                                    \
+    case MluScalarType::kF16:                                                                                          \
+        fn<half>(__VA_ARGS__);                                                                                         \
+        return;                                                                                                        \
+    case MluScalarType::kBF16:                                                                                         \
+        fn<bfloat16_t>(__VA_ARGS__);                                                                                   \
+        return;                                                                                                        \
+    case MluScalarType::kF32:                                                                                          \
+        fn<float>(__VA_ARGS__);                                                                                        \
+        return;                                                                                                        \
+    }
+} // namespace
+
+void OuterForwardLaunch(const void *input, const void *other, void *output, int64_t M, int64_t N, MluScalarType type,
+                        cnrtQueue_t queue) {
+    MLU_OUTER_FLOAT_SWITCH(OuterForwardTyped, input, other, output, M, N, queue)
+}
+
+// grad_input / grad_other 是 FP32 缓冲区；input / other / grad 同为 type 类型
+void OuterBackwardLaunch(const void *input, const void *other, const void *grad, void *grad_input, void *grad_other,
+                         int64_t M, int64_t N, MluScalarType type, cnrtQueue_t queue) {
+    MLU_OUTER_FLOAT_SWITCH(OuterBackwardTyped, input, other, grad, grad_input, grad_other, M, N, queue)
+}
+} // namespace infini_train::kernels::mlu
