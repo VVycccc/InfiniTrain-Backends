@@ -89,7 +89,8 @@ checkpoint in the grouped layout written by `tools/export_gpt2_llmc_grouped.py`.
 On 8 x MLU590-M9D all 86 GPT-2 cases pass at the official batch sizes (10 / 40 / 80) and iteration counts, 45 in
 FP32 and 41 in BF16, on one binary and in the script's default launch mode (`MLU_DEBUG_SYNC` is not set): basic 16,
 zero 14, 8_proc 10, lr_scheduler 10, recompute 14, lora 16 and checkpoint 6. The whole set takes 1 h 49 min of wall
-time, 41 min of it training. Every step loss is identical to the earlier runs made with `MLU_DEBUG_SYNC=1`.
+time, 43 min of it training (the step times multiplied by the iteration counts, summed over the cases). Every step
+loss is identical to the earlier runs made with `MLU_DEBUG_SYNC=1`.
 
 In FP32 the layouts at the official total batch of 5120 tokens agree to 1e-6 over the ten steps: DP8 prints
 5.219545 ... 4.800731 and the TP layouts 5.219546 ... 4.800732. In BF16 the multi-card layouts differ slightly
