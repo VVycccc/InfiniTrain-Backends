@@ -25,7 +25,7 @@ InfiniTrain 子模块。每个构建目录只选择一个后端，每个进程�
 | 后端 | 运行时 | 集合通信 | 模型示例 |
 | ---- | ------ | -------- | -------- |
 | [MACA](backends/maca/README.zh-CN.md) | MACA | MCCL（可选） | GPT-2、LLaMA 3、Mixtral |
-| [MLU](backends/mlu/README.zh-CN.md)（开发中） | CNRT | — | GPT-2、Llama 3、Mixtral、Qwen 3 |
+| [MLU](backends/mlu/README.zh-CN.md)（开发中） | CNRT | CNCL（可选） | GPT-2、Llama 3、Mixtral、Qwen 3 |
 
 模型源码通常来自锁定版本的 InfiniTrain 子模块。各后端提供运行时、算子、集合通信
 实现和构建集成，以便在对应加速器上运行其支持的模型示例。环境配置和使用方式见上表

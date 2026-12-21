@@ -27,7 +27,7 @@ process may register at most one provider for `DeviceType::kPrivateUse1`.
 | Backend | Runtime | Collectives | Model examples |
 | ------- | ------- | ----------- | -------------- |
 | [MACA](backends/maca/README.md) | MACA | MCCL (optional) | GPT-2, LLaMA 3, Mixtral |
-| [MLU](backends/mlu/README.md) (work in progress) | CNRT | — | GPT-2, Llama 3, Mixtral, Qwen 3 |
+| [MLU](backends/mlu/README.md) (work in progress) | CNRT | CNCL (optional) | GPT-2, Llama 3, Mixtral, Qwen 3 |
 
 The model sources normally come from the pinned InfiniTrain submodule. Each
 backend supplies the runtime, kernels, collective implementation, and build
