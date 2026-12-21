@@ -1,7 +1,7 @@
-// 对应上游 src/kernels/cuda/reduction.cu 的 Max/Min host 集成部分；设备 kernel 在 reduction.mlu。
-// 沿 dim 求最值：dim 前后各维折叠成 N/W，该维为 H；backward 用严格比较重放找首个 argmax，
-// tie 时梯度归最早出现的元素（与 CPU ReduceOpBackwardMask 的 > / < 语义一致）。
-// Sum/Mean 等其余 reduction 按需另行补充。
+// 对应上游 src/kernels/cuda/reduction.cu 的 host 集成部分；设备 kernel 在 reduction.mlu。
+// 沿 dim 求 Max / Min / Sum / Mean：dim 前后各维折叠成 N/W，该维为 H，按 (n*H+h)*W+w 寻址。
+// Max / Min 的 backward 用严格比较重放找首个 argmax，tie 时梯度归最早出现的元素
+// （与 CPU ReduceOpBackwardMask 的 > / < 语义一致）。
 
 #include <algorithm>
 #include <functional>
@@ -70,13 +70,14 @@ std::vector<int64_t> OutputDims(const std::vector<int64_t> &input_dims, int64_t 
 
 std::shared_ptr<Tensor> MaxForward(const std::shared_ptr<Tensor> &input, const int64_t dim, const bool keep_dim) {
     const auto ld = MakeLineDims(input->Dims(), NormalizeDim(input->Dims(), dim));
+    CHECK_GT(ld.H, 0) << "MLU Max: cannot reduce an empty axis";
     auto output = std::make_shared<Tensor>(OutputDims(input->Dims(), NormalizeDim(input->Dims(), dim), keep_dim),
                                            input->Dtype(), input->GetDevice());
     const auto queue = CurrentQueue(input->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
-            MaxForwardLaunch(input->DataPtr(), output->DataPtr(), ld.H, ld.N * ld.W, MluTypeTag<T>(), queue);
+            MaxForwardLaunch(input->DataPtr(), output->DataPtr(), ld.H, ld.W, ld.N * ld.W, MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "MaxForward");
         },
         "MLU MaxForward");
@@ -93,7 +94,7 @@ std::shared_ptr<Tensor> MaxBackward(const std::shared_ptr<Tensor> &grad_output, 
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
-            MaxBackwardLaunch(input->DataPtr(), grad_output->DataPtr(), grad_input->DataPtr(), ld.H, ld.N * ld.W,
+            MaxBackwardLaunch(input->DataPtr(), grad_output->DataPtr(), grad_input->DataPtr(), ld.H, ld.W, ld.N * ld.W,
                               MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "MaxBackward");
         },
@@ -103,13 +104,14 @@ std::shared_ptr<Tensor> MaxBackward(const std::shared_ptr<Tensor> &grad_output, 
 
 std::shared_ptr<Tensor> MinForward(const std::shared_ptr<Tensor> &input, const int64_t dim, const bool keep_dim) {
     const auto ld = MakeLineDims(input->Dims(), NormalizeDim(input->Dims(), dim));
+    CHECK_GT(ld.H, 0) << "MLU Min: cannot reduce an empty axis";
     auto output = std::make_shared<Tensor>(OutputDims(input->Dims(), NormalizeDim(input->Dims(), dim), keep_dim),
                                            input->Dtype(), input->GetDevice());
     const auto queue = CurrentQueue(input->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
-            MinForwardLaunch(input->DataPtr(), output->DataPtr(), ld.H, ld.N * ld.W, MluTypeTag<T>(), queue);
+            MinForwardLaunch(input->DataPtr(), output->DataPtr(), ld.H, ld.W, ld.N * ld.W, MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "MinForward");
         },
         "MLU MinForward");
@@ -126,7 +128,7 @@ std::shared_ptr<Tensor> MinBackward(const std::shared_ptr<Tensor> &grad_output, 
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
-            MinBackwardLaunch(input->DataPtr(), grad_output->DataPtr(), grad_input->DataPtr(), ld.H, ld.N * ld.W,
+            MinBackwardLaunch(input->DataPtr(), grad_output->DataPtr(), grad_input->DataPtr(), ld.H, ld.W, ld.N * ld.W,
                               MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "MinBackward");
         },
@@ -141,8 +143,8 @@ std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input, const i
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
-            SumForwardLaunch(input->DataPtr(), output->DataPtr(), ld.H, ld.N * ld.W, /*is_mean=*/false, MluTypeTag<T>(),
-                             queue);
+            SumForwardLaunch(input->DataPtr(), output->DataPtr(), ld.H, ld.W, ld.N * ld.W, /*is_mean=*/false,
+                             MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "SumForward");
         },
         "MLU SumForward");
@@ -158,7 +160,7 @@ std::shared_ptr<Tensor> SumBackward(const std::shared_ptr<Tensor> &grad_output, 
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         grad_output->Dtype(),
         [=]<typename T>() {
-            SumBackwardLaunch(grad_output->DataPtr(), grad_input->DataPtr(), ld.H, ld.N * ld.W, /*is_mean=*/false,
+            SumBackwardLaunch(grad_output->DataPtr(), grad_input->DataPtr(), ld.H, ld.W, ld.N * ld.W, /*is_mean=*/false,
                               MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "SumBackward");
         },
@@ -174,8 +176,8 @@ std::shared_ptr<Tensor> MeanForward(const std::shared_ptr<Tensor> &input, const 
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
-            SumForwardLaunch(input->DataPtr(), output->DataPtr(), ld.H, ld.N * ld.W, /*is_mean=*/true, MluTypeTag<T>(),
-                             queue);
+            SumForwardLaunch(input->DataPtr(), output->DataPtr(), ld.H, ld.W, ld.N * ld.W, /*is_mean=*/true,
+                             MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "MeanForward");
         },
         "MLU MeanForward");
@@ -191,7 +193,7 @@ std::shared_ptr<Tensor> MeanBackward(const std::shared_ptr<Tensor> &grad_output,
     core::mlu::DispatchMluFunc<INFINI_MLU_FLOATING_TYPES>(
         grad_output->Dtype(),
         [=]<typename T>() {
-            SumBackwardLaunch(grad_output->DataPtr(), grad_input->DataPtr(), ld.H, ld.N * ld.W, /*is_mean=*/true,
+            SumBackwardLaunch(grad_output->DataPtr(), grad_input->DataPtr(), ld.H, ld.W, ld.N * ld.W, /*is_mean=*/true,
                               MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "MeanBackward");
         },

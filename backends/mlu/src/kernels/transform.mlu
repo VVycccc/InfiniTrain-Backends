@@ -79,13 +79,14 @@ __mlu_global__ void SliceBackwardKernel(const T *grad_output, T *grad_input, Mlu
 }
 
 // The host casts mask to the input dtype; entries equal to one are selected.
-// kLead: mask[i / inner] (the mask covers the leading axes); otherwise mask[i % mask_extent].
+// kLead: mask[(i / inner) % mask_extent] (one entry covers an `inner` run of the input);
+// otherwise mask[i % mask_extent] (the mask repeats along the elements).
 
 template <typename T, bool kLead>
 __mlu_global__ void MaskForwardKernel(const T *input, const T *mask, T *output, T value, int64_t mask_extent,
                                       int64_t inner, int64_t num_elements) {
     for (int64_t i = taskId; i < num_elements; i += taskDim) {
-        const int64_t mask_idx = kLead ? (i / inner) : (i % mask_extent);
+        const int64_t mask_idx = kLead ? ((i / inner) % mask_extent) : (i % mask_extent);
         output[i] = (mask[mask_idx] == static_cast<T>(1)) ? value : input[i];
     }
 }
@@ -94,7 +95,7 @@ template <typename T, bool kLead>
 __mlu_global__ void MaskBackwardKernel(const T *grad_output, const T *mask, T *grad_input, int64_t mask_extent,
                                        int64_t inner, int64_t num_elements) {
     for (int64_t i = taskId; i < num_elements; i += taskDim) {
-        const int64_t mask_idx = kLead ? (i / inner) : (i % mask_extent);
+        const int64_t mask_idx = kLead ? ((i / inner) % mask_extent) : (i % mask_extent);
         grad_input[i] = (mask[mask_idx] == static_cast<T>(1)) ? static_cast<T>(0) : grad_output[i];
     }
 }

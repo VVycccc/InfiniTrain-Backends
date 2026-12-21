@@ -2,6 +2,7 @@
 // 设备侧复用 split.mlu 的拷贝 kernel（声明见 mlu_kernel_api.h）：
 // ConcatForward 与 SplitBackward 是同一映射（块连续 -> 目标 strided 行段），
 // ConcatBackward 与 SplitForward 是同一映射（目标 strided 行段 -> 块连续），角色对调零新代码。
+// 沿任意轴拼接；各输入在非拼接轴上必须相同、沿拼接轴长度可以不同，设备和 dtype 必须一致。
 
 #include <algorithm>
 #include <functional>
@@ -38,18 +39,34 @@ int64_t NormalizeDim(const std::vector<int64_t> &dims, int64_t dim) {
     }
     return dim;
 }
-} // namespace
 
-std::shared_ptr<Tensor> ConcatForward(const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
+// Every kernel reads all inputs with the first input's dtype, so the inputs must agree on it and on the device.
+// Only the non-concat axes have to match: the inputs may differ in length along the concat axis.
+int64_t CheckConcatInputs(const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
     CHECK(!inputs.empty());
-    const auto &base_dims = inputs[0]->Dims();
+    const auto &first = inputs.front();
+    const auto &base_dims = first->Dims();
     const int64_t d = NormalizeDim(base_dims, dim);
     CHECK_GE(d, 0);
     CHECK_LT(d, base_dims.size());
-
     for (const auto &t : inputs) {
-        CHECK(t->Dims() == base_dims) << "MLU Concat: all inputs must match on non-concat dims";
+        CHECK(t->GetDevice() == first->GetDevice() && t->Dtype() == first->Dtype())
+            << "MLU Concat: all inputs must be on one device and have the dtype of the first input";
+        CHECK_EQ(t->Dims().size(), base_dims.size());
+        for (size_t ax = 0; ax < base_dims.size(); ++ax) {
+            if (static_cast<int64_t>(ax) != d) {
+                CHECK_EQ(t->Dims()[ax], base_dims[ax]) << "MLU Concat: all inputs must match on non-concat dims";
+            }
+        }
     }
+    return d;
+}
+} // namespace
+
+std::shared_ptr<Tensor> ConcatForward(const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
+    const int64_t d = CheckConcatInputs(inputs, dim);
+    const auto &first = inputs.front();
+    const auto &base_dims = first->Dims();
     int64_t H_in = 0;
     for (const auto &t : inputs) { H_in += t->Dims()[d]; }
     const int64_t N = std::accumulate(base_dims.begin(), base_dims.begin() + d, int64_t(1), std::multiplies<int64_t>());
@@ -58,10 +75,10 @@ std::shared_ptr<Tensor> ConcatForward(const std::vector<std::shared_ptr<Tensor>>
 
     auto out_dims = base_dims;
     out_dims[d] = H_in;
-    auto output = std::make_shared<Tensor>(out_dims, inputs[0]->Dtype(), inputs[0]->GetDevice());
-    const auto queue = CurrentQueue(inputs[0]->GetDevice());
+    auto output = std::make_shared<Tensor>(out_dims, first->Dtype(), first->GetDevice());
+    const auto queue = CurrentQueue(first->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
-        inputs[0]->Dtype(),
+        first->Dtype(),
         [=]<typename T>() {
             int64_t start = 0;
             for (const auto &t : inputs) {
@@ -85,6 +102,14 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(const std::shared_ptr<Tensor
     const int64_t d = NormalizeDim(base_dims, dim);
     CHECK_GE(d, 0);
     CHECK_LT(d, base_dims.size());
+    for (const auto &dims : input_dims_list) {
+        CHECK_EQ(dims.size(), base_dims.size());
+        for (size_t ax = 0; ax < base_dims.size(); ++ax) {
+            if (static_cast<int64_t>(ax) != d) {
+                CHECK_EQ(dims[ax], base_dims[ax]) << "MLU Concat: all inputs must match on non-concat dims";
+            }
+        }
+    }
 
     int64_t H_in = 0;
     for (const auto &dims : input_dims_list) { H_in += dims[d]; }

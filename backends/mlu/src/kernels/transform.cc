@@ -61,6 +61,40 @@ bool DecideMaskLead(const std::vector<int64_t> &in, const std::vector<int64_t> &
     return !tail;
 }
 
+// How element i of a tensor of `shape` finds its entry in `mask`. The mask is aligned to the leading or the trailing
+// axes: leading singleton axes repeat the whole mask and trailing singleton axes lengthen the run covered by one
+// entry, so neither needs a copy. Only singleton axes between varying mask axes are expanded. Element i then reads
+// values[(i / inner) % extent], which is values[i % extent] when inner == 1.
+struct MaskLayout {
+    std::shared_ptr<Tensor> values; // the mask in the tensor's dtype
+    bool lead = false;              // an entry covers an `inner` run; otherwise the mask repeats along the elements
+    int64_t extent = 1;             // values->NumElements()
+    int64_t inner = 1;              // input elements covered by one entry
+};
+
+MaskLayout AlignMask(const std::vector<int64_t> &shape, const std::shared_ptr<Tensor> &mask, DataType dtype,
+                     const Device &device) {
+    const auto &mask_shape = mask->Dims();
+    MaskLayout layout;
+    layout.values = mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
+    const size_t offset = DecideMaskLead(shape, mask_shape) ? 0 : shape.size() - mask_shape.size();
+    size_t end = mask_shape.size();
+    while (end && mask_shape[end - 1] == 1) { --end; }
+    size_t first = 0;
+    while (first < end && mask_shape[first] == 1) { ++first; }
+    for (size_t axis = first; axis < end; ++axis) {
+        if (mask_shape[axis] == 1 && shape[offset + axis] != 1) {
+            const auto &repeat = Dispatcher::Instance().GetKernel({device.type(), "RepeatInterleaveForward"});
+            layout.values = repeat.Call<std::shared_ptr<Tensor>, const std::shared_ptr<Tensor> &, int64_t, int64_t>(
+                layout.values, shape[offset + axis], static_cast<int64_t>(axis));
+        }
+    }
+    for (size_t axis = offset + end; axis < shape.size(); ++axis) { layout.inner *= shape[axis]; }
+    layout.extent = layout.values->NumElements();
+    layout.lead = layout.inner != 1;
+    return layout;
+}
+
 MluIndexMeta MakeSliceMeta(const std::vector<int64_t> &in_dims, const std::vector<int64_t> &new_dims,
                            const std::vector<int64_t> &starts, const std::vector<int64_t> &steps) {
     CHECK_LE(in_dims.size(), MLU_MAX_META_DIMS);
@@ -174,24 +208,18 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input, const 
                                     float value) {
     CHECK(input->GetDevice() == mask->GetDevice()) << "Mask and input must be on the same device";
     const auto dtype = input->Dtype();
-    auto mask_casted = mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
-    // The mask is aligned to either the leading or the trailing axes of the input and
-    // each mask entry covers an `inner` run, so the kernel needs no broadcast copy.
-    const bool lead = DecideMaskLead(input->Dims(), mask_casted->Dims());
     auto output = std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
     if (!input->NumElements()) {
         return output;
     }
-
-    const int64_t mask_extent = mask_casted->NumElements();
+    const auto layout = AlignMask(input->Dims(), mask, dtype, input->GetDevice());
     const int64_t num_elements = input->NumElements();
-    const int64_t inner = num_elements / mask_extent;
     const auto queue = CurrentQueue(input->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
         dtype,
         [=]<typename T>() {
-            MaskForwardLaunch(input->DataPtr(), mask_casted->DataPtr(), output->DataPtr(), value, lead, mask_extent,
-                              inner, num_elements, MluTypeTag<T>(), queue);
+            MaskForwardLaunch(input->DataPtr(), layout.values->DataPtr(), output->DataPtr(), value, layout.lead,
+                              layout.extent, layout.inner, num_elements, MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "MaskForward");
         },
         "MLU MaskForward");
@@ -200,22 +228,18 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input, const 
 
 std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output, const std::shared_ptr<Tensor> &mask) {
     const auto dtype = grad_output->Dtype();
-    auto mask_casted = mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
-    const bool lead = DecideMaskLead(grad_output->Dims(), mask_casted->Dims());
     auto grad_input = std::make_shared<Tensor>(grad_output->Dims(), dtype, grad_output->GetDevice());
     if (!grad_output->NumElements()) {
         return grad_input;
     }
-
-    const int64_t mask_extent = mask_casted->NumElements();
+    const auto layout = AlignMask(grad_output->Dims(), mask, dtype, grad_output->GetDevice());
     const int64_t num_elements = grad_output->NumElements();
-    const int64_t inner = num_elements / mask_extent;
     const auto queue = CurrentQueue(grad_output->GetDevice());
     core::mlu::DispatchMluFunc<INFINI_MLU_ALL_NUMERIC_TYPES>(
         dtype,
         [=]<typename T>() {
-            MaskBackwardLaunch(grad_output->DataPtr(), mask_casted->DataPtr(), grad_input->DataPtr(), lead, mask_extent,
-                               inner, num_elements, MluTypeTag<T>(), queue);
+            MaskBackwardLaunch(grad_output->DataPtr(), layout.values->DataPtr(), grad_input->DataPtr(), layout.lead,
+                               layout.extent, layout.inner, num_elements, MluTypeTag<T>(), queue);
             ::infini_train::core::mlu::DebugSyncQueue(queue, "MaskBackward");
         },
         "MLU MaskBackward");

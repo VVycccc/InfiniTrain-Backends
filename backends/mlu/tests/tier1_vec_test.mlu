@@ -844,7 +844,7 @@ template <typename T> void TestLayerNorm(const char *tname) {
     }
 }
 
-// ---------------- 8. Reduction Sum / Max ----------------
+// ---------------- 8. Reduction Sum / Max (last axis: W == 1) ----------------
 template <typename T> void TestReduction(const char *tname) {
     struct Case {
         int64_t lines;
@@ -866,7 +866,8 @@ template <typename T> void TestReduction(const char *tname) {
 
         for (int is_mean : {0, 1}) {
             SumForwardKernel<T><<<kDimR, cnrtFuncTypeBlock, g_q>>>(static_cast<const T *>(dx), static_cast<T *>(dos),
-                                                                   c.H, c.lines, is_mean);
+                                                                   c.H,
+                                                                   /*W=*/1, c.lines, is_mean);
             SumForwardVecLaunch(dx, dov, c.H, c.lines, is_mean != 0, TagOf<T>(), g_q);
             CK(cnrtQueueSync(g_q));
             CK(cnrtMemcpy(hs.data(), dos, c.lines * sizeof(T), cnrtMemcpyDevToHost));
@@ -876,8 +877,8 @@ template <typename T> void TestReduction(const char *tname) {
             ReportTol(name, hs.data(), hv.data(), c.lines, (sizeof(T) == 4) ? 5e-4f : 0.25f,
                       (sizeof(T) == 4) ? 1e-4f : 2e-2f);
         }
-        MaxForwardKernel<T>
-            <<<kDimR, cnrtFuncTypeBlock, g_q>>>(static_cast<const T *>(dx), static_cast<T *>(dos), c.H, c.lines);
+        MaxForwardKernel<T><<<kDimR, cnrtFuncTypeBlock, g_q>>>(static_cast<const T *>(dx), static_cast<T *>(dos), c.H,
+                                                               /*W=*/1, c.lines);
         MaxForwardVecLaunch(dx, dov, c.H, c.lines, TagOf<T>(), g_q);
         CK(cnrtQueueSync(g_q));
         CK(cnrtMemcpy(hs.data(), dos, c.lines * sizeof(T), cnrtMemcpyDevToHost));
