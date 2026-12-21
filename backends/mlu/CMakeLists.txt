@@ -49,8 +49,6 @@ set(MLU_BACKEND_SOURCES
   src/backend.cc
   src/runtime/mlu_runtime_common.cc
   src/runtime/mlu_guard_impl.cc
-  src/core/ccl/cncl_common.cc
-  src/core/ccl/cncl_impl.cc
   src/kernels/no_op.cc
   src/kernels/fill.cc
   src/kernels/cast.cc
@@ -68,12 +66,22 @@ set(MLU_BACKEND_SOURCES
   src/kernels/gather.cc
   src/kernels/vocab_parallel_cross_entropy.cc
   src/kernels/concat.cc
+  src/kernels/outer.cc
   src/kernels/linear.cc
 )
 
-# linear.cc 的 GEMM 目前在主机上算（见该文件头部）。不指定构建类型时它是按 -O0 编译的，而官方 batch 下
-# 主机 GEMM 占了单步的大半时间。这里单独把这一个文件按 -O3 编译并关闭 FMA 收缩：关闭收缩后优化只是把
-# 同样的乘加向量化，k 方向的累加顺序不变，结果与 -O0 逐位一致。
+# Both files include <cncl.h> unconditionally, so they belong to the library only when CNCL is used.
+if(INFINITRAIN_MLU_WITH_CNCL)
+  list(APPEND MLU_BACKEND_SOURCES
+    src/core/ccl/cncl_common.cc
+    src/core/ccl/cncl_impl.cc
+  )
+endif()
+
+# linear.cc falls back to a host GEMM for shapes and dtypes that CNNL does not take, and whenever CNNL is off.
+# Without a build type it would be compiled at -O0, and at the official batch sizes the host GEMM dominates a step,
+# so this file alone is compiled at -O3 with FMA contraction disabled: the accumulation order along k is unchanged
+# and the results are bit-identical to -O0.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   set_source_files_properties(src/kernels/linear.cc PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 endif()
@@ -107,12 +115,11 @@ if(INFINITRAIN_MLU_WITH_CNNL)
   target_link_libraries(infini_train_mlu PRIVATE ${CNNL_LIBRARY})
 endif()
 
-# CNCL: compile CnclImpl under USE_CNCL and link libcncl. The static
-# registration in cncl_impl.cc registers a CclImpl for kPrivateUse1, which is
-# only discovered if this TU is linked --whole-archive; that is handled by the
-# MLUExecutable interface below.
+# CNCL: compile CnclImpl under USE_CNCL and link libcncl. USE_CNCL is only read inside this library. The static
+# registration in cncl_impl.cc registers a CclImpl for kPrivateUse1, which is only discovered if this TU is linked
+# --whole-archive; that is handled by the MLUExecutable interface below.
 if(INFINITRAIN_MLU_WITH_CNCL)
-  target_compile_definitions(infini_train_mlu PUBLIC USE_CNCL=1)
+  target_compile_definitions(infini_train_mlu PRIVATE USE_CNCL=1)
   target_link_libraries(infini_train_mlu PUBLIC ${CNCL_LIBRARY})
 endif()
 
@@ -123,25 +130,39 @@ endif()
 file(GLOB MLU_KERNEL_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/*.mlu")
 
+# Headers included by the device sources. cncc is not asked for a dependency file, so they are listed explicitly.
+set(MLU_KERNEL_HEADERS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mlu_kernel_api.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mlu_fast_path.h")
+
+set(MLU_ARCH_FLAGS)
+if(MLU_ARCH)
+  list(APPEND MLU_ARCH_FLAGS --bang-mlu-arch=${MLU_ARCH})
+endif()
+
+# Compiles one BANG C source with the cncc, include paths and arch flags used for every device object. The extra
+# arguments are the headers and sources it includes. src/kernels is on the path because the test programs include
+# the production .mlu files by bare name.
+function(mlu_add_cncc_object obj src)
+  get_filename_component(name ${src} NAME)
+  add_custom_command(
+    OUTPUT ${obj}
+    COMMAND ${CMAKE_COMMAND} -E env NEUWARE_HOME=${NEUWARE_HOME}
+      ${CNCC_EXECUTABLE} -std=c++17 -fPIC -c ${src} -o ${obj} ${MLU_ARCH_FLAGS}
+      "-I${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "-I${CMAKE_CURRENT_SOURCE_DIR}/src/kernels"
+      "-I${NEUWARE_HOME}/include"
+    DEPENDS ${src} ${ARGN}
+    COMMENT "cncc ${name}"
+    VERBATIM
+  )
+endfunction()
+
 set(MLU_KERNEL_OBJECTS)
 foreach(src ${MLU_KERNEL_SOURCES})
   get_filename_component(name ${src} NAME_WE)
   set(obj "${CMAKE_CURRENT_BINARY_DIR}/${name}.o")
-  set(arch_flags)
-  if(MLU_ARCH)
-    list(APPEND arch_flags --bang-mlu-arch=${MLU_ARCH})
-  endif()
-  add_custom_command(
-    OUTPUT ${obj}
-    COMMAND ${CMAKE_COMMAND} -E env NEUWARE_HOME=${NEUWARE_HOME}
-      ${CNCC_EXECUTABLE} -std=c++17 -fPIC -c ${src} -o ${obj} ${arch_flags}
-      "-I${CMAKE_CURRENT_SOURCE_DIR}/src"
-      "-I${NEUWARE_HOME}/include"
-    DEPENDS ${src}
-      "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/mlu_kernel_api.h"
-    COMMENT "cncc ${name}.mlu"
-    VERBATIM
-  )
+  mlu_add_cncc_object(${obj} ${src} ${MLU_KERNEL_HEADERS})
   list(APPEND MLU_KERNEL_OBJECTS ${obj})
 endforeach()
 
@@ -172,6 +193,36 @@ if(BUILD_TEST)
       RUN_SERIAL
     )
   endblock()
+
+  # Device programs that compare the vector kernels with the scalar ones bit for bit. They include the production
+  # .mlu files, so they are compiled with the same cncc, include paths and arch flags, and run in `check` mode
+  # (their bench modes are run by hand).
+  foreach(name cast elementwise16 elementwise nn tier1 transform)
+    set(obj "${CMAKE_CURRENT_BINARY_DIR}/tests/${name}_vec_test.o")
+    mlu_add_cncc_object(${obj} "${CMAKE_CURRENT_SOURCE_DIR}/tests/${name}_vec_test.mlu"
+      ${MLU_KERNEL_SOURCES} ${MLU_KERNEL_HEADERS})
+    add_executable(mlu_${name}_vec_test ${obj})
+    set_target_properties(mlu_${name}_vec_test PROPERTIES LINKER_LANGUAGE CXX)
+    target_link_libraries(mlu_${name}_vec_test PRIVATE ${CNRT_LIBRARY})
+    add_test(NAME test_mlu_vec_${name} COMMAND mlu_${name}_vec_test check)
+    set_tests_properties(test_mlu_vec_${name} PROPERTIES LABELS mlu RUN_SERIAL TRUE TIMEOUT 1800)
+  endforeach()
+
+  # The host entry points of the reduction, masked-fill, concat, gather and outer kernels against CPU reference
+  # values, once with the vector kernels and once with MLU_EW_FAST=0, so both paths are checked against the same
+  # values.
+  add_executable(test_mlu_axis_kernels tests/test_axis_kernels.cc)
+  target_include_directories(test_mlu_axis_kernels PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${INFINITRAIN_SOURCE_DIR}")
+  target_link_libraries(test_mlu_axis_kernels PRIVATE
+    InfiniTrain::Backend::MLUExecutable
+    GTest::gtest)
+  add_test(NAME test_mlu_axis_kernels COMMAND test_mlu_axis_kernels)
+  add_test(NAME test_mlu_axis_kernels_scalar COMMAND test_mlu_axis_kernels)
+  set_tests_properties(test_mlu_axis_kernels_scalar PROPERTIES ENVIRONMENT "MLU_EW_FAST=0")
+  set_tests_properties(test_mlu_axis_kernels test_mlu_axis_kernels_scalar
+    PROPERTIES LABELS mlu RUN_SERIAL TRUE TIMEOUT 600)
 endif()
 
 if(INFINITRAIN_BACKENDS_BUILD_EXAMPLES)
