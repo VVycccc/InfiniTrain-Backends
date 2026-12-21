@@ -8,8 +8,9 @@
 //      不是 NCCL 的 ncclCommInitAll。框架 CommInitAll(comms, ndev, devlist) 传进来的是
 //      通信组的全局 rank 数组，这里把 rank_list[i]=i（组内下标）、dev_list[i]=devlist[i]%DeviceCount()，
 //      再 cnrtSetDevice 到每张卡后调 cnclInitComms。
-//   4) cnclDataType_t：cnclHalf/cnclBfloat16/cnclFloat32/cnclInt8/cnclInt16/cnclInt32/
-//      cnclUint8/cnclUint16/cnclUint32/cnclUint64（注意 cncl.h 无 cnclFloat64/cnclInt64）。
+//   4) cnclDataType_t：cnclHalf/cnclBfloat16/cnclFloat32/cnclInt8/cnclInt16/cnclInt32/cnclInt64/
+//      cnclUint8/cnclUint16/cnclUint32/cnclUint64（注意 cncl.h 无 cnclFloat64）。
+//      int64 映射到 cnclInt64：框架的 ProcessGroup::Scatter 按原始 dtype 下发 token 等整型张量。
 //   5) cnclReduceOp_t 只有 cnclSum/cnclProd/cnclMax/cnclMin，没有 cnclAvg。
 //      框架 ReduceOpType::kAvg（DDP 默认 average_in_collective=true 时梯度 AllReduce、
 //      以及 example 的 loss AllReduce 都会用到）在此实现为 cnclSum 后原地乘 1/nrank
@@ -60,10 +61,10 @@ namespace {
 
 inline const std::unordered_map<DataType, cnclDataType_t> &CnclDtypeMap() {
     static const std::unordered_map<DataType, cnclDataType_t> map = {
-        {DataType::kINT8, cnclInt8},       {DataType::kUINT8, cnclUint8},  {DataType::kINT16, cnclInt16},
-        {DataType::kUINT16, cnclUint16},   {DataType::kINT32, cnclInt32},  {DataType::kUINT32, cnclUint32},
-        {DataType::kUINT64, cnclUint64},   {DataType::kFLOAT16, cnclHalf}, {DataType::kBFLOAT16, cnclBfloat16},
-        {DataType::kFLOAT32, cnclFloat32},
+        {DataType::kINT8, cnclInt8},         {DataType::kUINT8, cnclUint8},     {DataType::kINT16, cnclInt16},
+        {DataType::kUINT16, cnclUint16},     {DataType::kINT32, cnclInt32},     {DataType::kUINT32, cnclUint32},
+        {DataType::kUINT64, cnclUint64},     {DataType::kINT64, cnclInt64},     {DataType::kFLOAT16, cnclHalf},
+        {DataType::kBFLOAT16, cnclBfloat16}, {DataType::kFLOAT32, cnclFloat32},
     };
     return map;
 }
