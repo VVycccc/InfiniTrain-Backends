@@ -28,14 +28,20 @@ h0.ln_1.weight (observed as GPT-2 step-1 loss 18.2 instead of 4.96, on both
 CPU and MLU - see docs/validation.md 2026-11-09 entry).
 
 Usage:
-    python3 export_gpt2_llmc_grouped.py <model.safetensors> <output.bin>
+    python3 export_gpt2_llmc_grouped.py <model.safetensors> <output.bin> [--n-head N]
+
+The loader builds the model from the head count in the header, so it is read
+from `n_head` in the config.json next to the checkpoint or given with
+--n-head. It cannot be derived from the weights: assuming `n_embd // 64` would
+silently misread every checkpoint whose heads are not 64 wide.
 
 Requires only numpy. Verified against HF openai-community/gpt2 (124M).
 """
 
+import argparse
 import json
+import os
 import struct
-import sys
 
 import numpy as np
 
@@ -62,18 +68,39 @@ def w2d(t, name):
     return np.ascontiguousarray(t[name].T)
 
 
+def head_count(safetensors, override):
+    """Number of attention heads: --n-head, else `n_head` in the config.json next to the checkpoint."""
+    if override is not None:
+        return override
+    config_path = os.path.join(
+        os.path.dirname(os.path.abspath(safetensors)), "config.json"
+    )
+    with open(config_path) as f:
+        return json.load(f)["n_head"]
+
+
 def main():
-    if len(sys.argv) != 3:
-        print(__doc__)
-        sys.exit(2)
-    src, out = sys.argv[1], sys.argv[2]
+    parser = argparse.ArgumentParser(
+        description="Export a HF GPT-2 safetensors checkpoint to the grouped llmc-style .bin layout."
+    )
+    parser.add_argument(
+        "safetensors", help="HF safetensors file, with its config.json next to it"
+    )
+    parser.add_argument("output", help="the .bin file to write")
+    parser.add_argument(
+        "--n-head", type=int, help="number of attention heads (default: config.json)"
+    )
+    args = parser.parse_args()
+    src, out = args.safetensors, args.output
     t = load_safetensors(src)
     C = t["h.0.ln_1.weight"].shape[0]
     L = len({k.split(".")[1] for k in t if k.startswith("h.")})
     T = t["wpe.weight"].shape[0]
     V = t["wte.weight"].shape[0]
     PV = (V + 127) // 128 * 128
-    NH = C // 64
+    NH = head_count(src, args.n_head)
+    if NH <= 0 or C % NH:
+        parser.error(f"n_head={NH} does not divide n_embd={C}")
     print(f"C={C} L={L} T={T} V={V} padded={PV} n_head={NH}")
 
     header = np.zeros(256, dtype=np.int32)
@@ -114,7 +141,6 @@ def main():
             wr(t[f"h.{i}.mlp.c_proj.bias"])
         wr(t["ln_f.weight"])
         wr(t["ln_f.bias"])
-    import os
 
     print("wrote", out, os.path.getsize(out), "bytes")
 

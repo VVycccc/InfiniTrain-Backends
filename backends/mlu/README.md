@@ -1,7 +1,9 @@
 # MLU backend (Cambricon)
 
-`backends/mlu` registers a `PrivateUse1` backend named `mlu` for Cambricon MLU devices. It is a
-single-card integration. The provider registers the GPT-2, Llama 3, Mixtral and Qwen 3 examples.
+`backends/mlu` registers a `PrivateUse1` backend named `mlu` for Cambricon MLU devices. It runs
+single-card training and, with CNCL, the multi-card layouts of the framework: DP, TP, SP, PP,
+ZeRO, recomputation and LoRA. The provider registers the GPT-2, Llama 3, Mixtral and Qwen 3
+examples.
 
 ## Architecture in one paragraph
 
@@ -10,7 +12,9 @@ InfiniTrain exposes third-party devices through the `PrivateUse1` mechanism: no 
 from `src/backend.cc` (`infini_train::backends::mlu::RegisterBackend`):
 
 - `src/runtime/` - device guard, stream (CNRT queue), event (notifier), dispatch helpers;
-- `src/kernels/*.mlu` - pure BANG C device code, compiled by `cncc`;
+- `src/core/ccl/` - the CNCL implementation of the framework's `CclImpl`, compiled only when CNCL is used;
+- `src/kernels/*.mlu` - pure BANG C device code, compiled by `cncc`; the `*_vec.mlu` files hold the
+  vectorized kernels, and `MLU_EW_FAST=0` switches back to the scalar ones;
 - `src/kernels/*.cc` - host-side integration (dispatch + `REGISTER_KERNEL`), compiled by the host compiler;
 - `src/kernels/mlu_kernel_api.h` - the launcher interface between the two;
 - `include/infini_train_mlu/backend.h` - the only public header: the registration entry point
@@ -23,7 +27,7 @@ from `src/backend.cc` (`infini_train::backends::mlu::RegisterBackend`):
 
 | Item | Version used during development |
 |---|---|
-| Device | MLU590 (tested on MLU590-M9) |
+| Device | MLU590 (tested on MLU590-M9 and MLU590-M9D) |
 | Driver | v6.5.52 |
 | CNRT | 7.7.3 |
 | cncc | 5.7.6 (clang 11.1 based) |
@@ -31,8 +35,18 @@ from `src/backend.cc` (`infini_train::backends::mlu::RegisterBackend`):
 | CMake / Ninja | CMake >= 3.28, Ninja |
 | InfiniTrain | v0.7.0 (`c90338c`) |
 
-`CNNL` is optional at configure time: if `cnnl.h` / `libcnnl` are not found the build prints a
-warning and uses host GEMM. With CNNL, eligible contiguous BF16 linear operations use device matmul when CNNL supplies a zero-workspace algorithm. Other cases use host GEMM. Gather and Scatter currently use the release CPU implementation with explicit device transfers.
+Two libraries are optional; both are looked up under `NEUWARE_HOME` when the project is configured.
+
+| Library | CMake option | With it | Without it |
+|---|---|---|---|
+| CNNL | `INFINITRAIN_MLU_WITH_CNNL` (default `ON`) | Linear and Matmul run on the device through CNNL | host GEMM |
+| CNCL | `INFINITRAIN_MLU_WITH_CNCL` (default `ON`) | multi-card training through the framework's `ProcessGroup` / DDP | single-card runtime; the collective sources are not compiled |
+
+A library that is not installed, or switched off explicitly, only prints a configure warning.
+`MLU_CNNL_GEMM=0` moves the GEMMs back to the host at run time, as do shapes and dtypes that CNNL
+does not take. Gather uses a device kernel when the index has the input's size outside the gathered
+axis and the release CPU kernel otherwise; Scatter uses the release CPU kernel. The multi-card
+results below were recorded with CNCL 1.30.8 and CNNL 2.2.14.
 
 ## Build and test
 
@@ -44,9 +58,18 @@ cmake --build build-mlu -j8
 ctest --test-dir build-mlu -L '^mlu$' -j1 --output-on-failure
 ```
 
-Set `-DINFINITRAIN_MLU_WITH_CNNL=OFF` to build without CNNL. The public suites run against the MLU registrar on device 0. CNCL collectives are not implemented. This backend has no resettable pool peak; the framework displays zero for unavailable peak memory statistics.
+`-L '^mlu$'` runs three kinds of tests, all on device 0 (`MLU_VISIBLE_DEVICES` picks the card):
 
-## Model checks
+- the nine shared PrivateUse1 suites (`test_*_mlu`);
+- six device programs (`test_mlu_vec_*`) that compare each vector kernel with its scalar version bit for bit;
+- `test_mlu_axis_kernels` and `test_mlu_axis_kernels_scalar`, which run the reduction, masked-fill,
+  concat, gather and outer entry points against values computed on the CPU, once with the vector
+  kernels and once with `MLU_EW_FAST=0`.
+
+On MLU590-M9D all 17 entries pass, in the default launch mode and with `MLU_DEBUG_SYNC=1`. This backend has no
+resettable pool peak; the framework displays zero for unavailable peak memory statistics.
+
+## Single-card model checks
 
 From the repository root, copy `backends/mlu/scripts/single_card.json` outside the checkout and replace the model-specific input and weight paths. Run the pinned framework script (requires `jq`) for one or more model tags. The runner cleans the configured `BUILD_DIR`; use a dedicated build directory. The default build command assumes it is two levels below the repository root. Configure and run the shared tests separately as shown above.
 
@@ -56,6 +79,34 @@ bash third_party/InfiniTrain/scripts/run_models_and_profile.bash \
 ```
 
 Tags: `gpt2`, `llama3`, `mixtral`, `qwen3`. Each model needs its own compatible tokenizer data and checkpoint. Compilation and small architecture tests do not establish full checkpoint training support. Embedding indices must lie in `[0, vocabulary_size)`; out-of-range handling is not covered by this provider's training results.
+
+## Multi-card validation
+
+The multi-card entry is the upstream runner with its own `scripts/test_config.json`
+(`bash third_party/InfiniTrain/scripts/run_models_and_profile.bash --only-run <tag>`). The GPT-2 cases need the
+checkpoint in the grouped layout written by `tools/export_gpt2_llmc_grouped.py`.
+
+On 8 x MLU590-M9D all 86 GPT-2 cases pass at the official batch sizes (10 / 40 / 80) and iteration counts, 45 in
+FP32 and 41 in BF16, on one binary and in the script's default launch mode (`MLU_DEBUG_SYNC` is not set): basic 16,
+zero 14, 8_proc 10, lr_scheduler 10, recompute 14, lora 16 and checkpoint 6. The whole set takes 1 h 49 min of wall
+time, 43 min of it training (the step times multiplied by the iteration counts, summed over the cases). Every step
+loss is identical to the earlier runs made with `MLU_DEBUG_SYNC=1`.
+
+In FP32 the layouts at the official total batch of 5120 tokens agree to 1e-6 over the ten steps: DP8 prints
+5.219545 ... 4.800731 and the TP layouts 5.219546 ... 4.800732. In BF16 the multi-card layouts differ slightly
+more, by less than 0.005 at step 10 (DP8 4.751565, ZeRO DP8 4.753028, TP4 4.752314, PP8 4.755935). Per step, a
+single card takes 0.6 s at batch 4 and 8.4 s at batch 80, DP8 1.2 s at batch 10 per card, TP4 3.7 s at batch 40 and
+PP8 2.2 s at batch 10.
+
+A quick check of one multi-card path is the smoke script, which runs one step of DataParallel on N cards:
+
+```bash
+BUILD_DIR=build-mlu GPT2_LLMC_FILE=<grouped checkpoint> GPT2_INPUT_BIN=<tokens .bin> \
+  bash backends/mlu/tools/run_dp_smoke.sh 8 5120
+```
+
+The first-step loss must not change with the card count (the official DP8 case prints 5.219545); a loss that grows
+with it means the average in the collective is broken.
 
 ## v0.7.0 single-card results
 

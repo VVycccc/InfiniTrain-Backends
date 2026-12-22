@@ -409,7 +409,9 @@ bool MaskVecLaunch(const void *input, const void *mask, void *output, uint32_t o
     if (num_elements <= 0) {
         return num_elements == 0;
     }
-    if (mask_extent <= 0 || inner <= 0 || mask_extent * inner != num_elements) {
+    // lead：每个掩码项覆盖 inner 个元素，必须恰好铺满；否则掩码沿元素重复，周期必须整除元素总数（inner 不用）。
+    if (mask_extent <= 0 || inner <= 0
+        || (lead ? mask_extent * inner != num_elements : num_elements % mask_extent != 0)) {
         return false;
     }
     switch (elem_size) {

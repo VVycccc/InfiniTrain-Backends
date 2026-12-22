@@ -239,6 +239,8 @@ bool SliceForwardVecLaunch(const void *input, void *output, MluIndexMeta meta, i
                            cnrtQueue_t queue);
 bool SliceBackwardVecLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
                             int elem_size, cnrtQueue_t queue);
+// 向量化 MaskedFill（transform_vec.mlu），按 MaskForwardLaunch 的两种寻址方式分块处理，逐位同标量 kernel。
+// lead 为 true 时要求 mask_extent * inner == num_elements（掩码恰好铺满输入）；不满足时不发射、返回 false。
 bool MaskVecLaunch(const void *input, const void *mask, void *output, uint32_t one_bits, uint32_t fill_bits, bool lead,
                    int64_t mask_extent, int64_t inner, int64_t num_elements, int elem_size, cnrtQueue_t queue);
 
@@ -256,7 +258,8 @@ void SliceForwardLaunch(const void *input, void *output, MluIndexMeta meta, int6
 void SliceBackwardLaunch(const void *grad_output, void *grad_input, MluIndexMeta meta, int64_t num_elements,
                          MluScalarType type, cnrtQueue_t queue);
 
-// Each mask entry covers an inner run of the input; `lead` tells whether the mask is aligned to the leading axes.
+// The mask is in the tensor's dtype; entries equal to one are selected. With `lead` one entry covers an `inner` run
+// of the input (read at (i / inner) % mask_extent); otherwise the mask repeats along the elements (i % mask_extent).
 void MaskForwardLaunch(const void *input, const void *mask, void *output, float value, bool lead, int64_t mask_extent,
                        int64_t inner, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 void MaskBackwardLaunch(const void *grad_output, const void *mask, void *grad_input, bool lead, int64_t mask_extent,
@@ -301,30 +304,32 @@ void SplitBackwardLaunch(const void *grad_output, void *grad_input, int64_t H_in
                          int64_t start, int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 
 // -----------------------------------------------------------------------------
-// reduction（Max/Min）
+// reduction（Max / Min / Sum / Mean）
 // -----------------------------------------------------------------------------
-// 沿 dim 求最值：H 为该维长度，n_lines = N*W（dim 前后各维之积）；backward 的
-// 梯度归该线首个 argmax（严格比较重放，与 CPU 语义一致）
-void MaxForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
+// 沿 dim 归约：input 按连续布局看成 [N][H][W]（H 为该维长度，W 为该维之后各维之积），n_lines = N*W；
+// 第 i 条线对应输出元素 i，input 基址 (i / W) * H * W + i % W，线上步长 W。
+// Max / Min 的 backward 梯度归该线首个 argmax（严格比较重放，与 CPU 语义一致）；
+// Sum / Mean 以 float 累加后一次舍入回 T，Mean 的反向逐份 g/H。
+void MaxForwardLaunch(const void *input, void *output, int64_t H, int64_t W, int64_t n_lines, MluScalarType type,
                       cnrtQueue_t queue);
-// float32 / 16 位 Max 与 Sum 前向的向量化路径（reduction_vec.mlu）
+void MinForwardLaunch(const void *input, void *output, int64_t H, int64_t W, int64_t n_lines, MluScalarType type,
+                      cnrtQueue_t queue);
+void MaxBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t W,
+                       int64_t n_lines, MluScalarType type, cnrtQueue_t queue);
+void MinBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t W,
+                       int64_t n_lines, MluScalarType type, cnrtQueue_t queue);
+void SumForwardLaunch(const void *input, void *output, int64_t H, int64_t W, int64_t n_lines, bool is_mean,
+                      MluScalarType type, cnrtQueue_t queue);
+void SumBackwardLaunch(const void *grad_output, void *grad_input, int64_t H, int64_t W, int64_t n_lines, bool is_mean,
+                       MluScalarType type, cnrtQueue_t queue);
+
+// 末轴归约（W == 1，每条线是连续的一段）前向的向量化路径（reduction_vec.mlu）：
+// float32 / bf16 / fp16 的 Max、Sum / Mean；能处理时发射并返回 true，否则不发射、返回 false。
 void MaxForwardVecLaunchF32(const void *input, void *output, int64_t H, int64_t n_lines, cnrtQueue_t queue);
 bool MaxForwardVecLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
                          cnrtQueue_t queue);
 bool SumForwardVecLaunch(const void *input, void *output, int64_t H, int64_t n_lines, bool is_mean, MluScalarType type,
                          cnrtQueue_t queue);
-void MinForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, MluScalarType type,
-                      cnrtQueue_t queue);
-void MaxBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
-                       MluScalarType type, cnrtQueue_t queue);
-void MinBackwardLaunch(const void *input, const void *grad_output, void *grad_input, int64_t H, int64_t n_lines,
-                       MluScalarType type, cnrtQueue_t queue);
-
-// 沿 dim 求和/均值（is_mean=true 时前向除 H、反向逐份 g/H）；n_lines = N*W
-void SumForwardLaunch(const void *input, void *output, int64_t H, int64_t n_lines, bool is_mean, MluScalarType type,
-                      cnrtQueue_t queue);
-void SumBackwardLaunch(const void *grad_output, void *grad_input, int64_t H, int64_t n_lines, bool is_mean,
-                       MluScalarType type, cnrtQueue_t queue);
 
 // -----------------------------------------------------------------------------
 // gather
@@ -336,6 +341,17 @@ void GatherForwardLaunch(const void *input, const void *index, void *output, int
                          int64_t num_elements, MluScalarType type, cnrtQueue_t queue);
 void GatherBackwardLaunch(const void *index, const void *grad_output, void *grad_input, int64_t H_in, int64_t H_out,
                           int64_t W, int64_t n_lines, MluScalarType type, cnrtQueue_t queue);
+
+// -----------------------------------------------------------------------------
+// outer
+// -----------------------------------------------------------------------------
+// 外积：output[m, n] = input[m] * other[n]，input [M]、other [N]，output 与输入同为 type 类型。
+void OuterForwardLaunch(const void *input, const void *other, void *output, int64_t M, int64_t N, MluScalarType type,
+                        cnrtQueue_t queue);
+// 反向：grad_input[m] = sum_n grad[m, n] * other[n]，grad_other[n] = sum_m grad[m, n] * input[m]；
+// input / other / grad 同为 type 类型，grad_input / grad_other 为 FP32 缓冲区。
+void OuterBackwardLaunch(const void *input, const void *other, const void *grad, void *grad_input, void *grad_other,
+                         int64_t M, int64_t N, MluScalarType type, cnrtQueue_t queue);
 
 // -----------------------------------------------------------------------------
 // vocab parallel cross entropy（TP 专用 loss）

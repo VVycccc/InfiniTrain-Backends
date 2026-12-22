@@ -151,7 +151,8 @@ static int CheckMax() {
         // reduction.mlu 的匿名 namespace 嵌在 infini_train::kernels::mlu 里，所以要用带命名空间的名字
         infini_train::kernels::mlu::MaxForwardKernel<float>
             <<<infini_train::kernels::mlu::kReduceDim, cnrtFuncTypeBlock, g_queue>>>(static_cast<const float *>(dx),
-                                                                                     static_cast<float *>(dref), H, N);
+                                                                                     static_cast<float *>(dref), H,
+                                                                                     /*W=*/1, N);
         CK(cnrtPlaceNotifier(n1, g_queue));
         infini_train::kernels::mlu::MaxForwardVecLaunchF32(dx, dout, H, N, g_queue);
         CK(cnrtPlaceNotifier(n2, g_queue));

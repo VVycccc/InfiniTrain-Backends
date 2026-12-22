@@ -17,7 +17,31 @@ using Shape = std::vector<int64_t>;
 constexpr auto kCpu = Device::DeviceType::kCPU;
 TensorPtr On(const TensorPtr &x, Device d) { return std::make_shared<Tensor>(x->To(d)); }
 TensorPtr Host(const TensorPtr &x) { return On(x, Device(kCpu, 0)); }
+TensorPtr CastTo(const TensorPtr &x, DataType t) { return x->Dtype() == t ? x : std::make_shared<Tensor>(x->To(t)); }
+TensorPtr GatherIndices(const TensorPtr &index, const Shape &dims, int64_t dim) {
+    CHECK(index->Dtype() == DataType::kINT64);
+    CHECK_EQ(index->Dims().size(), dims.size());
+    if (dim < 0) {
+        dim += static_cast<int64_t>(dims.size());
+    }
+    CHECK_GE(dim, 0);
+    CHECK_LT(dim, static_cast<int64_t>(dims.size()));
+    CHECK(index->NumElements() == 0 || dims[dim] > 0) << "Cannot gather from an empty axis";
+    // Let the release kernel apply the same index normalization as CPU and MACA.
+    return Host(index);
+}
+TensorPtr HostFloat(const TensorPtr &x) {
+    CHECK(x->Dtype() == DataType::kFLOAT32 || x->Dtype() == DataType::kBFLOAT16 || x->Dtype() == DataType::kFLOAT16);
+    return Host(CastTo(x, DataType::kFLOAT32));
+}
 } // namespace
+TensorPtr GatherForwardHost(const TensorPtr &x, const TensorPtr &index, int64_t dim) {
+    auto idx = GatherIndices(index, x->Dims(), dim), in = HostFloat(x);
+    auto y = Dispatcher::Instance()
+                 .GetKernel({kCpu, "GatherForward"})
+                 .Call<TensorPtr, const TensorPtr &, const TensorPtr &, int64_t>(in, idx, dim);
+    return CastTo(On(y, x->GetDevice()), x->Dtype());
+}
 // Use the release's checked CPU routing kernels until native indexed copies are available.
 TensorPtr ScatterForward(const TensorPtr &values, const TensorPtr &indices, const Shape &dims) {
     CHECK(values->GetDevice() == indices->GetDevice());
